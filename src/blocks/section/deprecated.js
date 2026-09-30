@@ -16,10 +16,16 @@ import {
 	hoverVariationClasses,
 } from './utils/has-overlay-style';
 import { getDeprecatedBlockHTML } from '../../utils/deprecated-block-html';
+import metadata from './block.json';
+import currentSave from './save';
+import ShapeDivider, {
+	getRenderedShapeHeight,
+} from './components/ShapeDivider';
 // The SAME predicate the live renderer uses. Migration and render must agree on
 // what counts as an explicit size, or a pinned clearance can desync from the
 // divider it is meant to clear — see isUntouchedLegacyShapeSize below.
 import { isExplicitShapeSize } from '../../utils/shape-size';
+import { withLegacyOverlayOpacity } from '../../utils/overlay-opacity';
 
 // The height/width every shape-divider deprecation schema defaults to. A legacy
 // block carrying this value never had it written to the block comment (
@@ -447,6 +453,241 @@ function V7ShapeDivider({
 	return <div className={className} {...styleProps} aria-hidden="true" />;
 }
 
+/**
+ * Section save() as it was before the overlay opacity became colour-aware.
+ *
+ * Byte-for-byte the save() that shipped until the default overlay opacity
+ * dropped from 0.8 to 0.65 and alpha colours began emitting 1: every overlay
+ * wrote a fixed `--dsgo-overlay-opacity:0.8`. Everything else is identical to
+ * the current save(), including the live ShapeDivider (unchanged by that edit).
+ *
+ * @param {Object} props            Component props
+ * @param {Object} props.attributes Block attributes
+ * @return {JSX.Element} Saved markup.
+ */
+function saveWithFixedOverlayOpacity({ attributes }) {
+	const {
+		tagName = 'div',
+		constrainWidth,
+		contentWidth,
+		hoverBackgroundColor,
+		hoverTextColor,
+		hoverIconBackgroundColor,
+		hoverButtonBackgroundColor,
+		overlayColor,
+		shapeDividerTop,
+		shapeDividerTopBackgroundColor,
+		shapeDividerTopHeight,
+		shapeDividerTopWidth,
+		shapeDividerTopFlipX,
+		shapeDividerTopFlipY,
+		shapeDividerTopFront,
+		shapeDividerTopSpacing,
+		shapeDividerBottom,
+		shapeDividerBottomBackgroundColor,
+		shapeDividerBottomHeight,
+		shapeDividerBottomWidth,
+		shapeDividerBottomFlipX,
+		shapeDividerBottomFlipY,
+		shapeDividerBottomFront,
+		shapeDividerBottomSpacing,
+	} = attributes;
+
+	const shapeDividerTopBandColor = convertColorToCSSVar(
+		shapeDividerTopBackgroundColor
+	);
+	const shapeDividerBottomBandColor = convertColorToCSSVar(
+		shapeDividerBottomBackgroundColor
+	);
+
+	const hasOverlay =
+		!!overlayColor || hasOverlayStyleClass(attributes.className);
+
+	const className = [
+		'dsgo-stack',
+		!constrainWidth && 'dsgo-no-width-constraint',
+		hasOverlay && 'dsgo-stack--has-overlay',
+		(shapeDividerTop || shapeDividerBottom) &&
+			'dsgo-stack--has-shape-divider',
+		...hoverVariationClasses(attributes.className),
+	]
+		.filter(Boolean)
+		.join(' ');
+
+	const TagName = tagName || 'div';
+	const blockProps = useBlockProps.save({
+		className,
+		style: {
+			...(hoverBackgroundColor && {
+				'--dsgo-hover-bg-color':
+					convertColorToCSSVar(hoverBackgroundColor),
+			}),
+			...(hoverTextColor && {
+				'--dsgo-hover-text-color': convertColorToCSSVar(hoverTextColor),
+			}),
+			...(hoverIconBackgroundColor && {
+				'--dsgo-parent-hover-icon-bg': convertColorToCSSVar(
+					hoverIconBackgroundColor
+				),
+			}),
+			...(hoverButtonBackgroundColor && {
+				'--dsgo-parent-hover-button-bg': convertColorToCSSVar(
+					hoverButtonBackgroundColor
+				),
+			}),
+			...(overlayColor && {
+				'--dsgo-overlay-color': convertColorToCSSVar(overlayColor),
+				'--dsgo-overlay-opacity': '0.8',
+			}),
+			...(shapeDividerTop &&
+				!shapeDividerTopSpacing &&
+				getRenderedShapeHeight(shapeDividerTopHeight) !== null && {
+					'--dsgo-shape-clearance-top': `${getRenderedShapeHeight(
+						shapeDividerTopHeight
+					)}px`,
+				}),
+			...(shapeDividerBottom &&
+				!shapeDividerBottomSpacing &&
+				getRenderedShapeHeight(shapeDividerBottomHeight) !== null && {
+					'--dsgo-shape-clearance-bottom': `${getRenderedShapeHeight(
+						shapeDividerBottomHeight
+					)}px`,
+				}),
+		},
+	});
+
+	const innerStyle = {};
+	if (constrainWidth) {
+		innerStyle.maxWidth =
+			contentWidth || 'var(--wp--style--global--content-size, 1140px)';
+		innerStyle.marginLeft = 'auto';
+		innerStyle.marginRight = 'auto';
+	}
+	if (shapeDividerTop && shapeDividerTopSpacing) {
+		innerStyle.paddingTop = convertPresetToCSSVar(shapeDividerTopSpacing);
+	}
+	if (shapeDividerBottom && shapeDividerBottomSpacing) {
+		innerStyle.paddingBottom = convertPresetToCSSVar(
+			shapeDividerBottomSpacing
+		);
+	}
+
+	const innerBlocksProps = useInnerBlocksProps.save({
+		className: 'dsgo-stack__inner',
+		style: innerStyle,
+	});
+
+	return (
+		<TagName {...blockProps}>
+			<ShapeDivider
+				shape={shapeDividerTop}
+				position="top"
+				height={shapeDividerTopHeight}
+				width={shapeDividerTopWidth}
+				flipX={shapeDividerTopFlipX}
+				flipY={shapeDividerTopFlipY}
+				front={shapeDividerTopFront}
+				bandColor={shapeDividerTopBandColor}
+			/>
+			<div {...innerBlocksProps} />
+			<ShapeDivider
+				shape={shapeDividerBottom}
+				position="bottom"
+				height={shapeDividerBottomHeight}
+				width={shapeDividerBottomWidth}
+				flipX={shapeDividerBottomFlipX}
+				flipY={shapeDividerBottomFlipY}
+				front={shapeDividerBottomFront}
+				bandColor={shapeDividerBottomBandColor}
+			/>
+		</TagName>
+	);
+}
+
+// Version 11: Fixed 0.8 overlay opacity. The current save() resolves
+// `--dsgo-overlay-opacity` from the overlay colour (0.65 for opaque colours and
+// presets, 1 for colours carrying their own alpha), so every section stored
+// with an overlayColor and the old `--dsgo-overlay-opacity:0.8` mismatches it.
+//
+// Markup-change deprecation: WordPress reaches it by byte-matching the frozen
+// save() against an INVALID block, so no isEligible. No attribute changed, so
+// migrate() is a passthrough; the next save writes the new opacity.
+const v11 = {
+	apiVersion: 3,
+	supports: metadata.supports,
+	attributes: { ...metadata.attributes },
+	save: saveWithFixedOverlayOpacity,
+	migrate(attributes) {
+		return attributes;
+	},
+};
+
+// Version 11 (unconstrained): v10's `constrainWidth` default-false reading of an
+// inner container without a width style, combined with the fixed 0.8 overlay
+// opacity. v10 reuses the CURRENT save(), so without this entry a section that
+// needs v10's reading AND carries a 0.8 overlay would match no deprecation.
+const v11Unconstrained = {
+	apiVersion: 3,
+	supports: metadata.supports,
+	attributes: {
+		...metadata.attributes,
+		constrainWidth: { type: 'boolean', default: false },
+	},
+	save: saveWithFixedOverlayOpacity,
+	migrate(attributes) {
+		return { ...attributes, constrainWidth: false };
+	},
+};
+
+// Version 10: Unconstrained inner container with no `constrainWidth` in the
+// block comment. This entry is the CURRENT save(), reused verbatim; the only
+// thing it changes is the default `constrainWidth` parses to — `false` instead
+// of `true` — so a stored `.dsgo-stack__inner` carrying no width style is read
+// back as "the constraint was off" rather than as broken markup.
+//
+// Two kinds of content land here, and the stored HTML says the same thing in
+// both cases:
+//
+// 1. Sections saved during the 92 minutes on 2025-11-10 between 6cbf8183 (which
+//    introduced `constrainWidth` with `default: false`) and 1bbdbefa (which
+//    flipped it to `true`). WordPress omits default-valued attributes from the
+//    block comment, so those sections stored no `constrainWidth` at all and are
+//    indistinguishable — by attributes alone — from a current section that
+//    simply left the toggle on.
+// 2. Markup that never came from save(): generated or hand-edited content that
+//    turns the constraint off the way it looks like it works, by putting
+//    `dsgo-no-width-constraint` on `className`, and writes the inner container
+//    with no style. The class is inert (the block reads `constrainWidth`), so
+//    the current save() emits a `max-width` the stored HTML lacks.
+//
+// The attributes are ambiguous but the markup is not: an inner container with no
+// width style is what an unconstrained section renders as, under every version
+// of this block. migrate() therefore writes that intent back into
+// `constrainWidth` explicitly, so it lands in the comment and the block stops
+// depending on whatever the default happens to be.
+//
+// No isEligible: a section reaching this entry is INVALID (its stored HTML does
+// not match the current save()), and WordPress skips isEligible for invalid
+// blocks — it picks the version whose save() reproduces the stored HTML. A VALID
+// section must never be claimed here, and none can be: one that left the toggle
+// on stored the inner width style, which this save() does not emit under a
+// `false` default, and one that explicitly turned it off already carries
+// `"constrainWidth":false` in its comment and matches the current save() outright.
+const v10 = {
+	apiVersion: 3,
+	// Current-era supports and schema, taken from block.json so they cannot drift
+	// out of step with the save() below, which IS the current save().
+	supports: metadata.supports,
+	attributes: {
+		...metadata.attributes,
+		constrainWidth: { type: 'boolean', default: false },
+	},
+	save: currentSave,
+	migrate(attributes) {
+		return { ...attributes, constrainWidth: false };
+	},
+};
+
 // Version 9: Height-derived pixel clearance padding. Before this version the
 // inner container's shape-divider clearance was computed from the divider
 // height — `padding-top:${shapeDividerTopHeight || 100}px` (and the bottom
@@ -663,6 +904,7 @@ const v9 = {
 // the serialised class differs, not the attribute values; the current save()
 // then re-derives the hover classes from the variation.
 const v8 = {
+	apiVersion: 3,
 	supports: sharedSupports,
 	attributes: {
 		align: { type: 'string', default: 'full' },
@@ -877,6 +1119,7 @@ const v8 = {
 // class differs, not the attribute values; the current save() then re-renders
 // the block with the overlay class derived from the variation.
 const v7 = {
+	apiVersion: 3,
 	supports: sharedSupports,
 	attributes: {
 		align: { type: 'string', default: 'full' },
@@ -1102,6 +1345,7 @@ const v7 = {
 // them automatically. This is the same extension-injected attribute pattern
 // documented on the accordion and pill v1 deprecations in this repo.
 const v6 = {
+	apiVersion: 3,
 	supports: sharedSupports,
 	attributes: {
 		align: { type: 'string', default: 'full' },
@@ -1373,6 +1617,7 @@ const v6 = {
 // for near-miss markup. Verified in src/blocks/section/test/deprecated.test.js
 // — do not delete that test; it is the regression guard for this migration.
 const v5 = {
+	apiVersion: 3,
 	supports: sharedSupports,
 	attributes: {
 		align: { type: 'string', default: 'full' },
@@ -1558,6 +1803,7 @@ const v5 = {
 
 // Version 4: Shape dividers with background color inheritance but no text color for shape background
 const v4 = {
+	apiVersion: 3,
 	supports: sharedSupports,
 	attributes: {
 		align: { type: 'string', default: 'full' },
@@ -1735,6 +1981,7 @@ const v4 = {
 
 // Version 3: Shape dividers with currentColor fallback (before background color inheritance)
 const v3 = {
+	apiVersion: 3,
 	supports: sharedSupports,
 	attributes: {
 		align: { type: 'string', default: 'full' },
@@ -1898,6 +2145,7 @@ const v3 = {
 
 // Version 2: Before shape dividers - current save without shape dividers
 const v2 = {
+	apiVersion: 3,
 	supports: sharedSupports,
 	attributes: {
 		align: {
@@ -2030,6 +2278,7 @@ const v2 = {
 // v1 blocks have no align attribute value — WordPress only emits alignment
 // classes when the attribute is present and set.
 const v1 = {
+	apiVersion: 3,
 	supports: sharedSupports,
 	attributes: {
 		// Old blocks don't have align attribute, only className
@@ -2154,4 +2403,10 @@ const v1 = {
 };
 
 // Export deprecations in reverse chronological order (newest first)
-export default [v9, v8, v7, v6, v5, v4, v3, v2, v1];
+// v10 reuses the current save(), so the content it claims already carries the
+// colour-aware opacity and must not be pinned to the legacy strength.
+export default [
+	...withLegacyOverlayOpacity([v11, v11Unconstrained]),
+	v10,
+	...withLegacyOverlayOpacity([v9, v8, v7, v6, v5, v4, v3, v2, v1]),
+];

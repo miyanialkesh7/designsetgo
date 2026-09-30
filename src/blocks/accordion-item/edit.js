@@ -13,13 +13,13 @@ import classnames from 'classnames';
 
 // Icon components for different styles
 const ChevronIcon = () => (
-	<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor">
+	<svg viewBox="0 0 16 16" fill="currentColor">
 		<path d="M4.427 6.427l3.396 3.396a.25.25 0 00.354 0l3.396-3.396A.25.25 0 0011.396 6H4.604a.25.25 0 00-.177.427z" />
 	</svg>
 );
 
 const PlusMinusIcon = ({ isOpen }) => (
-	<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor">
+	<svg viewBox="0 0 16 16" fill="currentColor">
 		{isOpen ? (
 			<path d="M4 8h8v1H4z" />
 		) : (
@@ -36,7 +36,7 @@ const PlusMinusIcon = ({ isOpen }) => (
 );
 
 const CaretIcon = () => (
-	<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor">
+	<svg viewBox="0 0 16 16" fill="currentColor">
 		<path d="M6 7l2 2 2-2z" />
 	</svg>
 );
@@ -92,21 +92,24 @@ export default function AccordionItemEdit({
 		[siblingsString]
 	);
 
-	// Handle accordion item click
-	const handleToggle = (e) => {
-		e.preventDefault();
-		e.stopPropagation();
-
-		// Toggle current item
-		const newIsOpen = !isOpen;
+	// Open or close this item. In single-open mode, opening it closes its
+	// siblings — whether from the header or the "Open by Default" toggle, so
+	// the saved markup never marks two items open.
+	const setOpen = (newIsOpen) => {
 		setAttributes({ isOpen: newIsOpen });
 
-		// If opening and single mode, close all siblings
 		if (newIsOpen && !allowMultipleOpen) {
 			siblingClientIds.forEach((siblingId) => {
 				updateBlockAttributes(siblingId, { isOpen: false });
 			});
 		}
+	};
+
+	// Handle accordion item click
+	const handleToggle = (e) => {
+		e.preventDefault();
+		e.stopPropagation();
+		setOpen(!isOpen);
 	};
 
 	// Generate unique ID for accessibility
@@ -200,9 +203,7 @@ export default function AccordionItemEdit({
 										)
 							}
 							checked={isOpen}
-							onChange={(value) =>
-								setAttributes({ isOpen: value })
-							}
+							onChange={setOpen}
 							__nextHasNoMarginBottom
 						/>
 					</DsgoInspectorPanel.Item>

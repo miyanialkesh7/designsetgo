@@ -88,10 +88,9 @@ class DSGTableOfContents {
 			// Setup link click handlers
 			this.setupLinkHandlers();
 
-			// Setup scroll spy
-			if (this.scrollSmooth) {
-				this.setupScrollSpy(headings);
-			}
+			// Scroll spy highlights the current section whether or not link
+			// clicks animate — the two settings are independent.
+			this.setupScrollSpy(headings);
 
 			// Handle URL hash on page load
 			this.handleInitialHash();
@@ -283,6 +282,10 @@ class DSGTableOfContents {
 	}
 
 	scrollToTarget(target) {
+		// Let a closed Accordion (or anything else that hides content) reveal
+		// the target first; a hidden element has no position to scroll to.
+		target.dispatchEvent(new CustomEvent('dsgo-reveal', { bubbles: true }));
+
 		const rect = target.getBoundingClientRect();
 		const targetPosition = window.scrollY + rect.top - this.scrollOffset;
 
@@ -359,8 +362,11 @@ class DSGTableOfContents {
 					if (link) {
 						this.updateActiveLink(link);
 						// Update URL hash when scrolling through sections
-						// (but not during initial hash navigation to prevent override)
+						// (but not during initial hash navigation to prevent override).
+						// Highlighting runs for every TOC; rewriting the URL as the
+						// reader scrolls stays tied to Smooth Scroll, as it always was.
 						if (
+							this.scrollSmooth &&
 							!this.isInitialHashNavigation &&
 							!this.isManualNavigation &&
 							window.history.replaceState
@@ -391,6 +397,7 @@ class DSGTableOfContents {
 			.querySelectorAll('.dsgo-table-of-contents__link')
 			.forEach((link) => {
 				link.classList.remove('dsgo-table-of-contents__link--active');
+				link.removeAttribute('aria-current');
 				const li = link.closest('li');
 				if (li) {
 					li.classList.remove('dsgo-table-of-contents__item--active');
@@ -400,6 +407,8 @@ class DSGTableOfContents {
 		// Add active class to current link
 		if (activeLink) {
 			activeLink.classList.add('dsgo-table-of-contents__link--active');
+			// Expose the highlight to assistive tech, not just visually.
+			activeLink.setAttribute('aria-current', 'location');
 			const li = activeLink.closest('li');
 			if (li) {
 				li.classList.add('dsgo-table-of-contents__item--active');

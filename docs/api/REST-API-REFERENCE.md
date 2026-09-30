@@ -25,8 +25,8 @@ Returns all current settings merged with defaults.
 
 ```json
 {
-  "enabled_blocks": [],
-  "enabled_extensions": [],
+  "disabled_blocks": [],
+  "disabled_extensions": [],
   "excluded_blocks": [],
   "performance": { "conditional_loading": true, "cache_duration": 3600 },
   "forms": { "enable_honeypot": true, "enable_rate_limiting": true, "enable_email_logging": false, "retention_days": 30 },
@@ -51,8 +51,10 @@ Updates plugin settings. Partial updates are supported — only supplied keys ar
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
-| `enabled_blocks` | `array<string>` | Block names to enable. Empty = all enabled. |
-| `enabled_extensions` | `array<string>` | Extension names to enable. Empty = all enabled. |
+| `disabled_blocks` | `array<string>` | Block names to switch off. Every other block, including ones added in later releases, is enabled. Replaced wholesale; `[]` enables all. |
+| `disabled_extensions` | `array<string>` | Extension names to switch off. Same rules as `disabled_blocks`. |
+| `enabled_blocks` | `array<string>` | Deprecated; use `disabled_blocks`. An allowlist, converted on save: each catalog block it omits is disabled. Ignored when `disabled_blocks` is also sent. |
+| `enabled_extensions` | `array<string>` | Deprecated; use `disabled_extensions`. Converted the same way. |
 | `excluded_blocks` | `array<string>` | Block name patterns excluded from abilities API. |
 | `performance` | `object` | `{ conditional_loading: bool, cache_duration: int }` |
 | `forms` | `object` | `{ enable_honeypot: bool, enable_rate_limiting: bool, enable_email_logging: bool, retention_days: int }` |
@@ -264,7 +266,7 @@ Returns draft mode status for a post.
 
 Public form submission endpoint.
 
-**Source**: `includes/blocks/class-form-handler.php`
+**Source**: `includes/blocks/forms/class-form-handler.php`
 
 ### POST `/form/submit`
 
@@ -492,28 +494,30 @@ The Visual Revision Comparison endpoints (`GET /revisions/{post_id}`, `GET /revi
 
 Server-side rendering, editor preview, and filter-index management for the `designsetgo/query` block family.
 
-**Source**: `includes/blocks/class-query.php`, `includes/blocks/class-query-template-controller.php`
+**Source**: `includes/blocks/query/class-query.php`, `includes/blocks/query/class-query-template-controller.php`
 
-All write endpoints require an `X-WP-Nonce` header with a valid `wp_rest` nonce. The `/query/render` and `/query/preview` routes are editor-facing (require `read` / `edit_posts`); all filter-index and template routes require `manage_options` or `edit_post` as noted per endpoint.
+All write endpoints require an `X-WP-Nonce` header with a valid `wp_rest` nonce, except the public `/query/render` refresh route, which is authorised by a signed source instead. The `/query/render-preview` and `/query/preview` routes are editor-facing (require `edit_posts`); all filter-index and template routes require `manage_options` or `edit_post` as noted per endpoint.
 
 ---
 
 ### POST `/query/render`
 
-Server-side render of a Dynamic Query block, used by the editor live-preview path for users and terms (posts use `useEntityRecords` on the client).
+Public refresh of a Dynamic Query block already on a page — Load more, infinite scroll, filters, sort and search call it from the front end.
 
 | Auth | Capability | Nonce |
 |------|------------|-------|
-| Required | `read` | `X-WP-Nonce` |
+| Signed source | — | Logged-in users only |
+
+The request carries the signed refresh source the page's first paint embedded in `[data-dsgo-blobs-for]`. The route renders only a definition whose HMAC signature verifies (`403` otherwise) and never renders settings the caller supplies. A query placed in a post's content is further limited to people who can see that post (`404` otherwise). Visitors send no `X-WP-Nonce`: core rejects a stale one with `rest_cookie_invalid_nonce` before the route runs, and cached pages outlive their nonce.
 
 **Body Parameters**
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `queryId` | `string` | Yes | Block's unique query identifier (e.g. `q-a3f2c1b4d9`). |
-| `attributes` | `object` | Yes | Full block attributes object (source, perPage, taxQuery, etc.). |
+| `source` | `string` | Yes | The region's `data-dsgo-refresh-source` value, verbatim. |
+| `signature` | `string` | Yes | The region's `data-dsgo-signature` value, verbatim. |
 | `page` | `integer` | No | Page number (default `1`). |
-| `innerBlocks` | `string` | No | Serialized block-comment markup of inner blocks (item template + siblings). |
 | `params` | `object` | No | Active filter/sort state: keys from `designsetgo_query_url_params` allowlist and any `filter_<taxonomy>` keys. |
 | `currentUrl` | `string` | No | Canonical page URL used to build chip/reset links in the no-JS fallback. |
 
@@ -531,15 +535,27 @@ Server-side render of a Dynamic Query block, used by the editor live-preview pat
 
 ```bash
 curl -X POST "https://example.com/wp-json/designsetgo/v1/query/render" \
-  -H "X-WP-Nonce: $(wp eval 'echo wp_create_nonce("wp_rest");')" \
   -H "Content-Type: application/json" \
   -d '{
     "queryId": "q-a3f2c1b4d9",
-    "attributes": { "source": "posts", "postType": "post", "perPage": 6 },
-    "page": 1,
+    "source": "<data-dsgo-refresh-source from the page>",
+    "signature": "<data-dsgo-signature from the page>",
+    "page": 2,
     "params": { "filter_category": "news" }
   }'
 ```
+
+---
+
+### POST `/query/render-preview`
+
+Editor live preview: renders arbitrary attributes for the block being edited. Takes the same `queryId`, `page`, `params` and `currentUrl` as `/query/render`, plus `attributes` (object, required) and `innerBlocks` (serialized inner blocks) in place of the signed source.
+
+| Auth | Capability | Nonce |
+|------|------------|-------|
+| Required | `edit_posts` | `X-WP-Nonce` |
+
+A query for a post type the user can neither see (`is_post_type_viewable()`) nor edit gets a `403`, and manual and relationship queries — which span post types — are narrowed to the ones the user can. The output never carries a signed refresh source: signing editor-supplied settings would let a preview mint a definition the public route then trusts.
 
 ---
 
@@ -778,6 +794,113 @@ Imports a query template blob. Attributes are filtered against the current `bloc
 
 ---
 
+## Dynamic Tags
+
+Editor-side endpoints powering the Dynamic Tag Picker (source catalog, field discovery, live preview).
+
+**Source**: `includes/dynamic-tags/class-dynamic-tags-rest.php`
+
+All three routes require `edit_posts` — they expose data the editor can already see. `/preview` additionally honours the same password / viewable / protected-meta gates as the Block Bindings sources.
+
+### GET `/dynamic-tags/sources`
+
+Returns the catalog of registered binding sources with metadata.
+
+| Auth | Capability |
+|------|------------|
+| Required | `edit_posts` |
+
+**Query Parameters**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `returns` | `string` | No | Comma-separated return types to filter by (`text`\|`image`\|`url`\|`number`\|`date`). |
+| `postType` | `string` | No | Post type context for field discovery. |
+
+**Response** — `200 OK`
+
+```json
+{ "groups": [ "..." ], "sources": [ { "slug": "designsetgo/post-meta", "label": "Post Meta", "group": "post", "returns": ["text"], "args": {}, "supportsFieldDiscovery": true } ] }
+```
+
+### GET `/dynamic-tags/fields`
+
+Discovers available fields for a given source (e.g. ACF fields, meta keys).
+
+| Auth | Capability |
+|------|------------|
+| Required | `edit_posts` |
+
+**Query Parameters**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `source` | `string` | Yes | Source slug to discover fields for. |
+| `postType` | `string` | No | Post type context. Default `post`. |
+| `returns` | `string` | No | Return type filter. |
+
+**Response** — `200 OK` — Protected meta keys (prefixed `_`) are stripped from the result.
+
+```json
+{ "fields": [ { "key": "event_date", "label": "Event Date" } ] }
+```
+
+### GET `/dynamic-tags/preview`
+
+Resolves a binding source against a post context for live editor preview.
+
+| Auth | Capability |
+|------|------------|
+| Required | `edit_posts` |
+
+**Query Parameters**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `source` | `string` | Yes | Source slug. |
+| `args` | `object` | No | Source-specific arguments (e.g. `key`). |
+| `postId` | `integer` | No | Post to resolve against. |
+| `size` | `string` | No | Image size, when the source returns an image. Default `medium`. |
+
+**Response** — `200 OK` (or `{ "status": "error", "error": "unknown_source" }` for an unregistered slug).
+
+---
+
+## Text Path SVG Extraction
+
+Extracts a normalised, safe SVG `<path>` from user-supplied SVG markup for the Text Path block.
+
+**Source**: `includes/blocks/text-path/class-text-path-controller.php`
+
+### POST `/text-path/extract`
+
+| Auth | Capability |
+|------|------------|
+| Required | `upload_files` |
+
+**Body Parameters**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `svg` | `string` | Yes | Raw SVG markup (max 12,288 characters). |
+
+The SVG is parsed with `DOMDocument` (no external entities, no DTD), rejected if it contains `<script>`/`<foreignObject>` elements, and only a path matching a conservative command/argument allowlist is returned.
+
+**Response** — `200 OK`
+
+```json
+{ "viewBox": "0 0 100 100", "d": "M10 10 L90 90" }
+```
+
+**Error Responses**
+
+| Code | Status | Cause |
+|------|--------|-------|
+| `dsgo_text_path_invalid_svg` | 400 | SVG missing, oversized, or contains no safe path. |
+| `dsgo_text_path_forbidden` | 403 | Current user lacks `upload_files`. |
+
+---
+
 ## Markdown Content Negotiation
 
 Any published page or post URL returns Markdown when the request sends `Accept: text/markdown` (or outranks `text/html` via q-values). This feature is implemented at the `template_redirect` layer, not as a REST route.
@@ -805,7 +928,8 @@ See [MARKDOWN-CONTENT-NEGOTIATION.md](MARKDOWN-CONTENT-NEGOTIATION.md) for full 
 | GET | `/revisions/render/{revision_id}` | `edit_post` | `class-revision-rest-api.php` (**removed 2.1.0**) |
 | GET | `/revisions/diff/{from_id}/{to_id}` | `edit_post` | `class-revision-rest-api.php` (**removed 2.1.0**) |
 | POST | `/revisions/restore/{revision_id}` | `edit_post` | `class-revision-rest-api.php` (**removed 2.1.0**) |
-| POST | `/query/render` | `read` + nonce | `class-query.php` |
+| POST | `/query/render` | public, signed source | `class-query.php` |
+| POST | `/query/render-preview` | `edit_posts` + nonce | `class-query.php` |
 | GET | `/query/preview` | `edit_posts` + nonce | `class-query.php` |
 | POST | `/query/filter-register` | `manage_options` + nonce | `class-query.php` |
 | GET | `/query/filter-status` | `manage_options` | `class-query.php` |
@@ -815,6 +939,10 @@ See [MARKDOWN-CONTENT-NEGOTIATION.md](MARKDOWN-CONTENT-NEGOTIATION.md) for full 
 | GET | `/query/template` | `edit_post` on target | `class-query-template-controller.php` |
 | POST | `/query/template` | `edit_posts` | `class-query-template-controller.php` |
 | POST | `/form/submit` | Public | `class-form-handler.php` |
+| GET | `/dynamic-tags/sources` | `edit_posts` | `class-dynamic-tags-rest.php` |
+| GET | `/dynamic-tags/fields` | `edit_posts` | `class-dynamic-tags-rest.php` |
+| GET | `/dynamic-tags/preview` | `edit_posts` | `class-dynamic-tags-rest.php` |
+| POST | `/text-path/extract` | `upload_files` | `class-text-path-controller.php` |
 | POST | `/gdpr/export` | `manage_options` | `class-gdpr-compliance.php` |
 | DELETE | `/gdpr/delete` | `manage_options` | `class-gdpr-compliance.php` |
 | GET | `/llms-txt/post-types` | `manage_options` | `class-rest-controller.php` |

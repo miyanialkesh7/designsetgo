@@ -24,7 +24,12 @@ export default function TimelineSave({ attributes }) {
 			lineColor || 'var(--wp--preset--color--contrast, #e5e7eb)',
 		'--dsgo-timeline-line-thickness': `${lineThickness}px`,
 		'--dsgo-timeline-connector-style': connectorStyle,
-		'--dsgo-timeline-marker-size': `${markerSize}px`,
+		// Only an explicit Marker Size is written; left unset, style.scss
+		// resolves it from the theme token. Keep this key's position — explicit
+		// sizes saved before it became optional must still match byte-for-byte.
+		...(typeof markerSize === 'number' && {
+			'--dsgo-timeline-marker-size': `${markerSize}px`,
+		}),
 		'--dsgo-timeline-marker-color':
 			markerColor || 'var(--wp--preset--color--primary, #2563eb)',
 		'--dsgo-timeline-marker-border-color':

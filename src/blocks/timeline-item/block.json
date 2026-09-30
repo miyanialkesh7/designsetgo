@@ -73,7 +73,6 @@
 		"designsetgo/timeline/layout",
 		"designsetgo/timeline/lineColor",
 		"designsetgo/timeline/markerStyle",
-		"designsetgo/timeline/markerSize",
 		"designsetgo/timeline/markerColor",
 		"designsetgo/timeline/markerBorderColor",
 		"designsetgo/timeline/animateOnScroll"
@@ -132,5 +131,5 @@
 	},
 	"editorScript": "file:./index.js",
 	"editorStyle": "file:./index.css",
-	"style": "file:./index.css"
+	"style": "file:./style-index.css"
 }

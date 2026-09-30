@@ -8,7 +8,10 @@
  * @since 1.0.0
  */
 
-/* global NodeFilter, IntersectionObserver, requestAnimationFrame */
+/* global IntersectionObserver, requestAnimationFrame */
+
+export { UNIT_CLASS, wrapTextNodes } from './splitter';
+import { UNIT_CLASS, wrapTextNodes } from './splitter';
 
 // Store observers for cleanup
 const activeObservers = new WeakMap();
@@ -23,71 +26,21 @@ function prefersReducedMotion() {
 }
 
 /**
- * Wrap text nodes in spans for word or character split mode
+ * Scroll distance still available below the current position.
  *
- * @param {HTMLElement} element   The element to process
- * @param {string}      splitMode 'word' or 'character'
+ * @return {number} Pixels of remaining document scroll, never negative.
  */
-function wrapTextNodes(element, splitMode) {
-	// Preserve original text content for screen readers
-	const originalText = element.textContent;
-	element.setAttribute('aria-label', originalText);
-	// Use TreeWalker to find all text nodes while preserving HTML structure
-	const walker = document.createTreeWalker(
-		element,
-		NodeFilter.SHOW_TEXT,
-		null,
-		false
+function remainingScroll() {
+	const doc = document.documentElement;
+	const maxScroll = Math.max(
+		0,
+		Math.max(
+			doc.scrollHeight,
+			document.body ? document.body.scrollHeight : 0
+		) - window.innerHeight
 	);
 
-	const textNodes = [];
-	let node;
-	while ((node = walker.nextNode())) {
-		// Skip empty or whitespace-only nodes
-		if (node.textContent.trim()) {
-			textNodes.push(node);
-		}
-	}
-
-	// Process each text node
-	textNodes.forEach((textNode) => {
-		const parent = textNode.parentNode;
-		const fragment = document.createDocumentFragment();
-
-		if (splitMode === 'character') {
-			// Split by character
-			const chars = textNode.textContent.split('');
-			chars.forEach((char) => {
-				if (char === ' ') {
-					// Preserve spaces without wrapping
-					fragment.appendChild(document.createTextNode(' '));
-				} else {
-					const span = document.createElement('span');
-					span.className = 'dsgo-text-reveal-unit';
-					span.setAttribute('aria-hidden', 'true');
-					span.textContent = char;
-					fragment.appendChild(span);
-				}
-			});
-		} else {
-			// Split by word (default)
-			const words = textNode.textContent.split(/(\s+)/);
-			words.forEach((word) => {
-				if (/^\s+$/.test(word)) {
-					// Preserve whitespace without wrapping
-					fragment.appendChild(document.createTextNode(word));
-				} else if (word) {
-					const span = document.createElement('span');
-					span.className = 'dsgo-text-reveal-unit';
-					span.setAttribute('aria-hidden', 'true');
-					span.textContent = word;
-					fragment.appendChild(span);
-				}
-			});
-		}
-
-		parent.replaceChild(fragment, textNode);
-	});
+	return Math.max(0, maxScroll - (window.scrollY || doc.scrollTop || 0));
 }
 
 /**
@@ -97,7 +50,7 @@ function wrapTextNodes(element, splitMode) {
  * @param {NodeList}    spans      All span units
  * @param {number}      totalUnits Total number of units
  */
-function updateRevealProgress(element, spans, totalUnits) {
+export function updateRevealProgress(element, spans, totalUnits) {
 	const rect = element.getBoundingClientRect();
 	const viewportHeight = window.innerHeight;
 
@@ -107,16 +60,29 @@ function updateRevealProgress(element, spans, totalUnits) {
 	const elementHeight = rect.height;
 
 	// Start revealing slightly after element enters viewport (20% into viewport)
-	// Finish revealing when element center reaches viewport center
 	const scrollStart = viewportHeight * 0.8; // Element starts reveal at 80% down viewport
-	const scrollEnd = viewportHeight / 2; // Element center at viewport center
 
 	// Calculate progress based on element center position
 	const elementCenter = elementTop + elementHeight / 2;
+
+	// Finish revealing when the element's centre reaches the viewport centre -
+	// unless the page runs out of scroll first. Text near the bottom of a
+	// document, or on a page too short to scroll at all, can never travel that
+	// far, and a reveal that never completes leaves the "Fade & Rise" effect's
+	// units permanently at opacity 0: invisible copy, not a missing flourish.
+	// So when the natural finish line is out of reach, it moves down to the
+	// highest position the element can actually get to. Centre and remaining
+	// scroll fall at the same rate, so that position is fixed rather than a
+	// target that recedes with every frame.
+	const highestReachableCenter = elementCenter - remainingScroll();
+	const scrollEnd = Math.max(viewportHeight / 2, highestReachableCenter);
+
 	const scrollRange = scrollStart - scrollEnd;
 
-	// Progress from 0 (just entered) to 1 (center of viewport)
-	let progress = (scrollStart - elementCenter) / scrollRange;
+	// Progress from 0 (just entered) to 1 (fully revealed). A non-positive
+	// range means the element is already as far up as it will ever get.
+	let progress =
+		scrollRange > 0 ? (scrollStart - elementCenter) / scrollRange : 1;
 
 	// Clamp progress between 0 and 1
 	progress = Math.max(0, Math.min(1, progress));
@@ -149,6 +115,11 @@ function initTextReveal(element) {
 	const revealColor = element.dataset.dsgoTextRevealColor || '#2563eb';
 	const splitMode = element.dataset.dsgoTextRevealSplitMode || 'word';
 	const transition = element.dataset.dsgoTextRevealTransition || 150;
+	const effect = element.dataset.dsgoTextRevealEffect || 'color';
+
+	// The effect decides what each unit does once it is revealed; the reveal
+	// order itself is the same scroll-progress walk either way.
+	element.classList.add(`dsgo-text-reveal--${effect}`);
 
 	// Set CSS custom properties (base color inherits from the block's text color)
 	element.style.setProperty('--dsgo-text-reveal-color', revealColor);
@@ -161,7 +132,7 @@ function initTextReveal(element) {
 	wrapTextNodes(element, splitMode);
 
 	// Get all spans
-	const spans = element.querySelectorAll('.dsgo-text-reveal-unit');
+	const spans = element.querySelectorAll(`.${UNIT_CLASS}`);
 	const totalUnits = spans.length;
 
 	if (totalUnits === 0) {

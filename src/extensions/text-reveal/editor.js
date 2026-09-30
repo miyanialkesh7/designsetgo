@@ -10,8 +10,9 @@
 import { addFilter } from '@wordpress/hooks';
 import { createHigherOrderComponent } from '@wordpress/compose';
 import TextRevealPanel from './components/TextRevealPanel';
-import { SUPPORTED_BLOCKS } from './constants';
+import { DEFAULT_TEXT_REVEAL_SETTINGS, SUPPORTED_BLOCKS } from './constants';
 import { convertColorToCSSVar } from '../../utils/convert-preset-to-css-var';
+import { isExtensionEnabled } from '../../utils/is-extension-enabled';
 
 /**
  * Add text reveal controls to block edit component
@@ -78,6 +79,7 @@ function addTextRevealSaveProps(extraProps, blockType, attributes) {
 		dsgoTextRevealColor,
 		dsgoTextRevealSplitMode,
 		dsgoTextRevealTransition,
+		dsgoTextRevealEffect,
 	} = attributes;
 
 	// Skip if text reveal not enabled
@@ -94,6 +96,18 @@ function addTextRevealSaveProps(extraProps, blockType, attributes) {
 		'data-dsgo-text-reveal-transition': dsgoTextRevealTransition || 150,
 	};
 
+	// Only emitted when it differs from the default. Content saved before this
+	// attribute existed has no such attribute in its stored HTML, so emitting
+	// it unconditionally would make every existing text-reveal block fail
+	// validation on the next editor load. The frontend already falls back to
+	// 'color' when the attribute is absent.
+	if (
+		dsgoTextRevealEffect &&
+		dsgoTextRevealEffect !== DEFAULT_TEXT_REVEAL_SETTINGS.effect
+	) {
+		dataAttributes['data-dsgo-text-reveal-effect'] = dsgoTextRevealEffect;
+	}
+
 	// Add class
 	let className = extraProps.className || '';
 	className += ' has-dsgo-text-reveal';
@@ -106,12 +120,16 @@ function addTextRevealSaveProps(extraProps, blockType, attributes) {
 }
 
 // Register filters
-addFilter(
-	'editor.BlockEdit',
-	'designsetgo/text-reveal/with-controls',
-	withTextRevealControls,
-	100 // After core styling
-);
+// Controls only: attributes and saved markup stay registered so existing
+// content still validates when the extension is switched off.
+if (isExtensionEnabled('text-reveal')) {
+	addFilter(
+		'editor.BlockEdit',
+		'designsetgo/text-reveal/with-controls',
+		withTextRevealControls,
+		100 // After core styling
+	);
+}
 
 addFilter(
 	'editor.BlockListBlock',

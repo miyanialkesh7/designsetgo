@@ -62,7 +62,7 @@ use WP_REST_Response;
  *    @param int    $submission_id   Submission post ID
  *    @param string $form_id         Form identifier
  *    @param bool   $email_sent      Whether email was sent successfully
- *    @param string $email_to        Recipient email address
+ *    @param string $email_to        Recipient email address(es), comma-separated
  *    @param string $email_subject   Email subject line
  *
  * 6. designsetgo_form_turnstile_failed
@@ -100,6 +100,22 @@ class Form_Handler {
 	private Form_Security $security;
 
 	/**
+	 * Transient holding definitions for forms that live outside wp_posts.
+	 *
+	 * Bump the version whenever the definition shape changes, so a cached
+	 * definition missing a newer key never skips that key's checks.
+	 */
+	const EXTERNAL_DEFINITIONS_CACHE = 'dsgo_form_external_definitions_v2';
+
+	/**
+	 * Transient prefix for a single form definition resolved from wp_posts.
+	 *
+	 * Version 3 adds `rules`, and drops definitions v2 cached from
+	 * password-protected posts. Bump alongside EXTERNAL_DEFINITIONS_CACHE.
+	 */
+	const DEFINITION_CACHE_PREFIX = 'dsgo_form_definition_v3_';
+
+	/**
 	 * Constructor.
 	 */
 	public function __construct() {
@@ -121,6 +137,10 @@ class Form_Handler {
 
 		// Invalidate cached form block attributes when posts are saved.
 		add_action( 'save_post', array( $this, 'clear_form_attributes_cache' ) );
+
+		// Forms outside wp_posts (block widgets, theme-file templates, patterns).
+		add_action( 'update_option_widget_block', array( $this, 'clear_external_form_definitions' ) );
+		add_action( 'switch_theme', array( $this, 'clear_external_form_definitions' ) );
 	}
 
 	/**
@@ -198,6 +218,12 @@ class Form_Handler {
 						'type'     => 'string',
 						'default'  => '',
 					),
+					'sourcePostId'    => array(
+						'required'          => false,
+						'type'              => 'integer',
+						'default'           => 0,
+						'sanitize_callback' => 'absint',
+					),
 					'turnstile_token' => array(
 						'type'              => 'string',
 						'default'           => '',
@@ -269,12 +295,21 @@ class Form_Handler {
 		$timestamp     = $request->get_param( 'timestamp' );
 		$form_settings = $this->get_form_settings();
 
-		// Look up per-block attributes for rate limiting and Turnstile enforcement.
-		// Fallback (2/60s) is intentionally stricter than the block-level default
-		// — it only applies to orphaned/legacy submissions where the per-block
-		// configuration is missing.
-		$block_attrs        = $this->get_form_block_attributes( $form_id );
-		$rate_limit_count   = isset( $block_attrs['rateLimitCount'] ) ? absint( $block_attrs['rateLimitCount'] ) : 2;
+		// Resolve the complete published form definition before running checks that
+		// can consume resources. A form ID is an untrusted client value: accepting
+		// an unknown one would let callers bypass its field schema and per-form
+		// controls entirely.
+		$form_definition = $this->get_form_definition( $form_id, $this->get_source_post_id( $request ) );
+		if ( null === $form_definition ) {
+			return new WP_Error(
+				'unknown_form',
+				__( 'This form is no longer available.', 'designsetgo' ),
+				array( 'status' => 404 )
+			);
+		}
+
+		$block_attrs        = $form_definition['attributes'];
+		$rate_limit_count   = isset( $block_attrs['rateLimitCount'] ) ? absint( $block_attrs['rateLimitCount'] ) : 3;
 		$rate_limit_window  = isset( $block_attrs['rateLimitWindow'] ) ? absint( $block_attrs['rateLimitWindow'] ) : 60;
 		$turnstile_required = ! empty( $block_attrs['enableTurnstile'] );
 
@@ -299,19 +334,40 @@ class Form_Handler {
 			if ( is_wp_error( $rate_limit_check ) ) {
 				return $rate_limit_check;
 			}
+
+			$global_rate_limit_check = $this->security->check_global_rate_limit();
+			if ( is_wp_error( $global_rate_limit_check ) ) {
+				return $global_rate_limit_check;
+			}
 		}
 
-		// Turnstile verification.
-		// If the block requires Turnstile, reject submissions without a valid token.
-		$turnstile_token = $request->get_param( 'turnstile_token' );
-		if ( $turnstile_required && empty( $turnstile_token ) ) {
-			return new WP_Error(
-				'turnstile_required',
-				__( 'Security verification is required. Please complete the challenge and try again.', 'designsetgo' ),
-				array( 'status' => 403 )
-			);
-		}
-		if ( ! empty( $turnstile_token ) ) {
+		// Turnstile verification. Only a form that requires Turnstile checks a
+		// token: a stray one on any other form is ignored rather than
+		// verified, so that form never depends on Cloudflare being reachable.
+		if ( $turnstile_required ) {
+			// Without both keys the widget can't render, or the server can't
+			// check what it returns. Say so plainly instead of asking the
+			// visitor to complete a challenge that isn't there.
+			if ( ! Form_Security::is_turnstile_configured() ) {
+				/** This action is documented below. */
+				do_action( 'designsetgo_form_turnstile_failed', $form_id, $this->security->get_client_ip(), 'turnstile_not_configured' );
+
+				return new WP_Error(
+					'turnstile_not_configured',
+					__( 'This form can\'t accept submissions right now. Please contact the site owner.', 'designsetgo' ),
+					array( 'status' => 503 )
+				);
+			}
+
+			$turnstile_token = (string) $request->get_param( 'turnstile_token' );
+			if ( '' === $turnstile_token ) {
+				return new WP_Error(
+					'turnstile_required',
+					__( 'Security verification is required. Please complete the challenge and try again.', 'designsetgo' ),
+					array( 'status' => 403 )
+				);
+			}
+
 			$turnstile_result = $this->security->verify_turnstile( $turnstile_token );
 			if ( is_wp_error( $turnstile_result ) ) {
 				/**
@@ -328,8 +384,8 @@ class Form_Handler {
 		}
 
 		// Sanitize and validate all fields.
-		$form_field_types  = $this->get_form_field_types( $form_id );
-		$field_constraints = $this->get_form_field_value_constraints( $form_id );
+		$form_field_types  = $form_definition['field_types'];
+		$field_constraints = $form_definition['constraints'];
 		$sanitized_fields  = array();
 		foreach ( $fields as $field ) {
 			if ( ! isset( $field['name'] ) || ! isset( $field['value'] ) ) {
@@ -339,9 +395,17 @@ class Form_Handler {
 			$field_name           = sanitize_text_field( $field['name'] );
 			$field_value          = $field['value'];
 			$submitted_field_type = isset( $field['type'] ) ? sanitize_text_field( $field['type'] ) : 'text';
-			$field_type           = isset( $form_field_types[ $field_name ] )
-				? $form_field_types[ $field_name ]
-				: $submitted_field_type;
+
+			// Only fields the saved form declares are validated, stored and
+			// emailed. Anything else is dropped rather than failing the whole
+			// submission: Cloudflare Turnstile injects cf-turnstile-response
+			// inside the form, other plugins add hidden inputs of their own, and
+			// none of that is the visitor's data.
+			if ( ! isset( $form_field_types[ $field_name ] ) && ! empty( $form_field_types ) ) {
+				continue;
+			}
+
+			$field_type = isset( $form_field_types[ $field_name ] ) ? $form_field_types[ $field_name ] : $submitted_field_type;
 
 			// Server-defined allowed values for constrained field types (only
 			// present for select/checkbox/hidden fields resolved from the block).
@@ -349,8 +413,13 @@ class Form_Handler {
 				? $field_constraints[ $field_name ]
 				: null;
 
-			// Type-specific validation.
+			// Type-specific validation, then the constraints the field renders
+			// (minlength, pattern, min/max, step), which only the browser
+			// enforced before.
 			$validation_result = $this->validate_field( $field_value, $field_type, $allowed_values );
+			if ( true === $validation_result && isset( $form_definition['rules'][ $field_name ] ) ) {
+				$validation_result = Form_Field_Rules::check( $field_value, $form_definition['rules'][ $field_name ] );
+			}
 			if ( is_wp_error( $validation_result ) ) {
 				// Security monitoring hook for validation failures.
 				do_action( 'designsetgo_form_validation_failed', $form_id, $field_name, $field_type, $validation_result->get_error_code(), $this->security->get_client_ip() );
@@ -376,6 +445,16 @@ class Form_Handler {
 			);
 		}
 
+		foreach ( $form_definition['required_fields'] as $field_name ) {
+			if ( ! isset( $sanitized_fields[ $field_name ] ) || $this->is_empty_field_value( $sanitized_fields[ $field_name ]['value'] ) ) {
+				return new WP_Error(
+					'required_field_missing',
+					__( 'Please complete all required fields.', 'designsetgo' ),
+					array( 'status' => 400 )
+				);
+			}
+		}
+
 		// Store submission.
 		$submission_id = $this->store_submission( $form_id, $sanitized_fields );
 
@@ -388,11 +467,12 @@ class Form_Handler {
 		}
 
 		// Send email notification if enabled (settings looked up server-side from block attributes).
-		$this->send_email_notification( $form_id, $sanitized_fields, $submission_id );
+		$this->send_email_notification( $form_id, $sanitized_fields, $submission_id, $block_attrs );
 
 		// Increment rate limit counter ONLY after successful submission.
 		if ( $form_settings['enable_rate_limiting'] ) {
 			$this->security->increment_rate_limit( $form_id, $rate_limit_window );
+			$this->security->increment_global_rate_limit();
 		}
 
 		// Trigger action hook for email notifications, integrations, etc.
@@ -406,6 +486,20 @@ class Form_Handler {
 			),
 			200
 		);
+	}
+
+	/**
+	 * Determine whether a sanitized field value should fail a required check.
+	 *
+	 * @param mixed $value Sanitized field value.
+	 * @return bool True when the value is empty.
+	 */
+	private function is_empty_field_value( $value ) {
+		if ( is_array( $value ) ) {
+			return empty( $value );
+		}
+
+		return '' === trim( (string) $value );
 	}
 
 	/**
@@ -443,6 +537,7 @@ class Form_Handler {
 		$request->set_param( 'fields', isset( $data['fields'] ) ? $data['fields'] : array() );
 		$request->set_param( 'honeypot', isset( $data['honeypot'] ) ? $data['honeypot'] : '' );
 		$request->set_param( 'timestamp', isset( $data['timestamp'] ) ? $data['timestamp'] : '' );
+		$request->set_param( 'sourcePostId', isset( $data['sourcePostId'] ) ? absint( $data['sourcePostId'] ) : 0 );
 		$request->set_param( 'turnstile_token', isset( $data['turnstile_token'] ) ? sanitize_text_field( $data['turnstile_token'] ) : '' );
 
 		$result = $this->handle_form_submission( $request );
@@ -500,9 +595,17 @@ class Form_Handler {
 
 			$field_type = isset( $field_types[ $key ] ) ? sanitize_text_field( $field_types[ $key ] ) : 'text';
 
+			// String values go through unsanitized, as they do on the REST
+			// path: handle_form_submission() checks each against the field's
+			// constraints and then sanitizes it by field type. Sanitizing here
+			// first changed what was checked (`<` grew into `&lt;`, whitespace
+			// collapsed), rejecting values the browser had accepted, and
+			// stripped a textarea's line breaks before sanitize_textarea_field()
+			// could keep them. An array (`name[]`) becomes an empty string, as
+			// sanitize_text_field() always made it.
 			$fields[] = array(
 				'name'  => $key,
-				'value' => sanitize_text_field( wp_unslash( $value ) ),
+				'value' => is_string( $value ) ? wp_unslash( $value ) : '', // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Validated and sanitized by type in handle_form_submission().
 				'type'  => $field_type,
 			);
 		}
@@ -525,17 +628,59 @@ class Form_Handler {
 				$referer
 			);
 		} else {
-			$redirect = add_query_arg(
-				array(
-					'dsgo_form_status' => 'success',
-					'dsgo_form_id'     => $form_id,
-				),
-				$referer
-			);
+			$redirect = $this->get_success_redirect_url( $form_id, $request );
+
+			if ( '' === $redirect ) {
+				$redirect = add_query_arg(
+					array(
+						'dsgo_form_status' => 'success',
+						'dsgo_form_id'     => $form_id,
+					),
+					$referer
+				);
+			}
 		}
 
 		wp_safe_redirect( $redirect );
 		exit;
+	}
+
+	/**
+	 * The form's own "Redirect URL", for a submission that did not go through AJAX.
+	 *
+	 * The AJAX path follows this URL in view.js; a plain POST — AJAX Submit
+	 * off, or the automatic fallback when a host blocks both REST and
+	 * admin-ajax — must land in the same place. The URL comes from the
+	 * published form's attributes, never from the request, and matches
+	 * view.js's rule: http(s) only, any host.
+	 *
+	 * @param string          $form_id Form ID.
+	 * @param WP_REST_Request $request Submission request, for the source post.
+	 * @return string Redirect URL, or '' when the form has none.
+	 */
+	private function get_success_redirect_url( $form_id, $request ) {
+		$definition = $this->get_form_definition( $form_id, $this->get_source_post_id( $request ) );
+		$url        = isset( $definition['attributes']['redirectUrl'] ) ? $definition['attributes']['redirectUrl'] : '';
+		$url        = is_string( $url ) ? esc_url_raw( trim( $url ), array( 'http', 'https' ) ) : '';
+
+		if ( '' === $url ) {
+			return '';
+		}
+
+		// wp_safe_redirect() only follows hosts on this list, so admit the one
+		// the author configured.
+		$host = wp_parse_url( $url, PHP_URL_HOST );
+		if ( $host ) {
+			add_filter(
+				'allowed_redirect_hosts',
+				static function ( $hosts ) use ( $host ) {
+					$hosts[] = $host;
+					return $hosts;
+				}
+			);
+		}
+
+		return $url;
 	}
 
 	/**
@@ -605,6 +750,16 @@ class Form_Handler {
 					return new WP_Error(
 						'invalid_phone',
 						__( 'Invalid phone number.', 'designsetgo' )
+					);
+				}
+				break;
+
+			case 'country_code':
+				// Every entry in form-phone-field/country-codes.js is "+" and 1-4 digits.
+				if ( ! is_string( $value ) || ! preg_match( '/^\+\d{1,4}$/', $value ) ) {
+					return new WP_Error(
+						'invalid_country_code',
+						__( 'Invalid country code.', 'designsetgo' )
 					);
 				}
 				break;
@@ -731,6 +886,9 @@ class Form_Handler {
 				'ajaxUrl'      => admin_url( 'admin-ajax.php' ),
 				'adminPostUrl' => admin_url( 'admin-post.php' ),
 				'ajaxNonce'    => wp_create_nonce( 'designsetgo_form_submit' ),
+				// Sent back as sourcePostId so a form ID shared by several pages
+				// resolves to the copy on this one.
+				'postId'       => is_singular() ? get_queried_object_id() : 0,
 			)
 		);
 
@@ -742,7 +900,10 @@ class Form_Handler {
 			$handle,
 			'dsgoIntegrations',
 			array(
-				'turnstileSiteKey' => ! empty( $integrations_settings['turnstile_site_key'] ) ? esc_js( $integrations_settings['turnstile_site_key'] ) : '',
+				'turnstileSiteKey'    => ! empty( $integrations_settings['turnstile_site_key'] ) ? esc_js( $integrations_settings['turnstile_site_key'] ) : '',
+				// wp_localize_script() stringifies booleans ("1" / ""), so read
+				// it as truthy in JS, never with `=== true`.
+				'turnstileConfigured' => Form_Security::is_turnstile_configured(),
 			)
 		);
 	}
@@ -801,14 +962,19 @@ class Form_Handler {
 	 * in post content), NOT from the client request. This prevents attackers from
 	 * manipulating email recipients, sender addresses, or body content.
 	 *
-	 * @param string $form_id Form ID.
-	 * @param array  $fields Sanitized form fields.
-	 * @param int    $submission_id Submission post ID.
+	 * @param string     $form_id       Form ID.
+	 * @param array      $fields        Sanitized form fields.
+	 * @param int        $submission_id Submission post ID.
+	 * @param array|null $block_attrs   Attributes of the form the submission was
+	 *                                  validated against. Passing them keeps the
+	 *                                  email on the same copy of a shared form ID.
 	 */
-	private function send_email_notification( $form_id, $fields, $submission_id ) {
+	private function send_email_notification( $form_id, $fields, $submission_id, $block_attrs = null ) {
 		// Look up email settings from the form block attributes (server-side only).
 		// This prevents client-side manipulation of email configuration.
-		$block_attrs = $this->get_form_block_attributes( $form_id );
+		if ( null === $block_attrs ) {
+			$block_attrs = $this->get_form_block_attributes( $form_id );
+		}
 
 		if ( ! $block_attrs || empty( $block_attrs['enableEmail'] ) ) {
 			if ( ! $block_attrs && defined( 'WP_DEBUG' ) && WP_DEBUG ) {
@@ -838,11 +1004,18 @@ class Form_Handler {
 		$email_reply_to  = str_replace( $newline_chars, '', $email_reply_to );
 
 		// Validate and set defaults (single sanitization pass).
-		if ( empty( $email_to ) || ! is_email( $email_to ) ) {
-			$email_to = get_option( 'admin_email' );
-		} else {
-			$email_to = sanitize_email( $email_to );
-		}
+		// Several recipients may be listed, separated by commas or semicolons.
+		// Invalid entries are dropped rather than sinking the whole list; only
+		// a list with no valid address at all falls back to the admin email.
+		// Kept as a comma-separated string, which wp_mail() accepts and which
+		// the designsetgo_form_email_sent hook and stored meta already carry.
+		$recipients = array_filter(
+			array_map( 'trim', preg_split( '/[,;]/', $email_to ) ),
+			'is_email'
+		);
+		$email_to   = empty( $recipients )
+			? get_option( 'admin_email' )
+			: implode( ', ', array_unique( array_map( 'sanitize_email', $recipients ) ) );
 
 		if ( empty( $email_subject ) ) {
 			$email_subject = __( 'New Form Submission', 'designsetgo' );
@@ -1107,13 +1280,53 @@ class Form_Handler {
 	 * @return array|null Block attributes array, or null if not found.
 	 */
 	private function get_form_block_attributes( $form_id ) {
-		// Check transient cache first to avoid LIKE queries on every submission.
-		// v2 prefix invalidates older caches that were stored before block-type
-		// defaults were merged into parsed attributes.
-		$cache_key = 'dsgo_form_attrs_v2_' . md5( $form_id );
+		// Preserve the legacy attributes cache for installations that already have
+		// it populated. New lookups use the complete definition cache below.
+		$legacy_cache = get_transient( 'dsgo_form_attrs_v2_' . md5( $form_id ) );
+		if ( false !== $legacy_cache && is_array( $legacy_cache ) ) {
+			return $legacy_cache;
+		}
+
+		$form_definition = $this->get_form_definition( $form_id );
+
+		return null === $form_definition ? null : $form_definition['attributes'];
+	}
+
+	/**
+	 * Resolve the server-owned definition for a public form.
+	 *
+	 * Parsing the post once keeps the validation schema, required flags, and
+	 * submission configuration in sync. Only published posts are eligible: a
+	 * private or draft form must not become a public submission endpoint just
+	 * because its predictable ID is known. Forms that never live in wp_posts —
+	 * block widgets, templates still served from theme or plugin files, and
+	 * registered patterns — are resolved from those sources instead.
+	 *
+	 * Form IDs are not unique in practice: DSGo patterns ship fixed IDs, and a
+	 * form copied between pages keeps its ID. When the submitting page is known
+	 * and holds the form, that copy wins over whichever one the site-wide lookup
+	 * would find first.
+	 *
+	 * @param string $form_id        Form identifier to look up.
+	 * @param int    $source_post_id Page the form was submitted from, or 0.
+	 * @return array{attributes: array, field_types: array, constraints: array, required_fields: string[], rules: array}|null Form definition or null.
+	 */
+	private function get_form_definition( $form_id, $source_post_id = 0 ) {
+		if ( ! is_string( $form_id ) || '' === $form_id ) {
+			return null;
+		}
+
+		if ( $source_post_id ) {
+			$source_definition = $this->get_source_post_form_definition( $form_id, $source_post_id );
+			if ( null !== $source_definition ) {
+				return $source_definition;
+			}
+		}
+
+		$cache_key = self::DEFINITION_CACHE_PREFIX . md5( $form_id );
 		$cached    = get_transient( $cache_key );
 
-		if ( false !== $cached ) {
+		if ( false !== $cached && is_array( $cached ) ) {
 			return $cached;
 		}
 
@@ -1128,54 +1341,264 @@ class Form_Handler {
 				"SELECT ID, post_content FROM {$wpdb->posts}
 				WHERE post_content LIKE %s
 				AND post_content LIKE %s
-				AND post_status IN ('publish', 'private')
+				AND post_status = 'publish'
 				LIMIT 5",
 				'%' . $wpdb->esc_like( 'designsetgo/form-builder' ) . '%',
 				'%' . $wpdb->esc_like( '"formId":"' . $form_id . '"' ) . '%'
 			)
 		);
 
-		if ( empty( $posts ) ) {
-			return null;
-		}
+		foreach ( (array) $posts as $post ) {
+			if ( ! $this->is_eligible_form_host( (int) $post->ID ) ) {
+				continue;
+			}
+			$blocks     = parse_blocks( $post->post_content );
+			$form_block = $this->find_form_block( $blocks, $form_id );
+			if ( null !== $form_block ) {
+				$definition = $this->build_form_definition( $form_block );
 
-		foreach ( $posts as $post ) {
-			$blocks = parse_blocks( $post->post_content );
-			$attrs  = $this->find_form_block_attributes( $blocks, $form_id );
-			if ( null !== $attrs ) {
-				// Cache for 1 hour. Invalidated on save_post via clear_form_attributes_cache().
-				set_transient( $cache_key, $attrs, HOUR_IN_SECONDS );
-				return $attrs;
+				set_transient( $cache_key, $definition, HOUR_IN_SECONDS );
+				return $definition;
 			}
 		}
 
-		return null;
+		return $this->get_external_form_definition( $form_id );
 	}
 
 	/**
-	 * Recursively search parsed blocks for a form-builder block with matching formId.
+	 * Whether a published post may serve its form to the site-wide lookup.
 	 *
-	 * @param array  $blocks  Parsed blocks array.
-	 * @param string $form_id Form identifier to match.
-	 * @return array|null Block attributes if found, null otherwise.
+	 * This lookup ignores who is asking and its result is cached for everyone,
+	 * so it cannot honour a visitor's password cookie: a password-protected
+	 * post is never eligible. A form there is still reachable through
+	 * get_source_post_form_definition(), which checks that cookie.
+	 *
+	 * Viewability is not required. The query already limits candidates to
+	 * published posts, and this lookup is the only way to reach a form kept in
+	 * a post type that is not publicly viewable but renders into public pages:
+	 * synced patterns, templates and template parts, and theme builder or popup
+	 * post types (GeneratePress and Kadence Elements, Blocksy Content Blocks,
+	 * Spectra popups). Sites that want it narrower can use the filter.
+	 *
+	 * @param int $post_id Post ID.
+	 * @return bool
 	 */
-	private function find_form_block_attributes( $blocks, $form_id ) {
+	private function is_eligible_form_host( $post_id ) {
+		$post = get_post( $post_id );
+		if ( ! $post || '' !== $post->post_password ) {
+			return false;
+		}
+
+		/**
+		 * Filters whether a published post may serve its form to submissions
+		 * that name no source page.
+		 *
+		 * Password-protected posts never reach this filter. The result is cached
+		 * with the form definition for an hour, so return the same answer for
+		 * every visitor.
+		 *
+		 * @since 2.8.3
+		 *
+		 * @param bool     $allowed Whether the post is eligible. Default true.
+		 * @param \WP_Post $post    Candidate post.
+		 */
+		return (bool) apply_filters( 'designsetgo_form_lookup_allows_post', true, $post );
+	}
+
+	/**
+	 * Build the server-owned definition for a parsed form block.
+	 *
+	 * @param array $form_block Parsed designsetgo/form-builder block.
+	 * @return array{attributes: array, field_types: array, constraints: array, required_fields: string[], rules: array} Form definition.
+	 */
+	private function build_form_definition( array $form_block ) {
+		$inner_blocks = isset( $form_block['innerBlocks'] ) ? $form_block['innerBlocks'] : array();
+
+		return array(
+			'attributes'      => $this->apply_form_block_defaults( $form_block['attrs'] ),
+			'field_types'     => $this->extract_field_types_from_blocks( $inner_blocks ),
+			'constraints'     => $this->extract_field_value_constraints_from_blocks( $inner_blocks ),
+			'required_fields' => $this->extract_required_field_names_from_blocks( $inner_blocks ),
+			'rules'           => Form_Field_Rules::extract( $inner_blocks ),
+		);
+	}
+
+	/**
+	 * Identify the page a submission was sent from.
+	 *
+	 * The view script sends the page ID it was localized with. Requests without one —
+	 * the admin-post path, or a cached page running an older view.js — fall
+	 * back to the referer. Either value is client-supplied, which is safe here
+	 * because it only chooses between published copies of the form.
+	 *
+	 * @param WP_REST_Request $request Request object.
+	 * @return int Post ID, or 0 when unknown.
+	 */
+	private function get_source_post_id( $request ) {
+		$source_post_id = absint( $request->get_param( 'sourcePostId' ) );
+		if ( $source_post_id ) {
+			return $source_post_id;
+		}
+
+		$referer = wp_get_referer();
+
+		// phpcs:ignore WordPressVIPMinimum.Functions.RestrictedFunctions.url_to_postid_url_to_postid -- Not a VIP site; runs at most once per rate-limited submission, and only without sourcePostId.
+		return $referer ? url_to_postid( $referer ) : 0;
+	}
+
+	/**
+	 * Resolve a form from the page it was submitted from.
+	 *
+	 * Deliberately uncached: it parses a single post, and caching per page
+	 * would need its own invalidation for a lookup that is already cheap.
+	 *
+	 * The post ID is client-supplied, so it may only select a copy the requester
+	 * could have seen and submitted anyway: a publicly viewable post, unlocked
+	 * if it has a password. Every such copy is already a public endpoint, so
+	 * naming it grants nothing that visiting that page wouldn't.
+	 *
+	 * @param string $form_id Form identifier to look up.
+	 * @param int    $post_id Source post ID.
+	 * @return array|null Form definition, or null when that post isn't viewable to the requester or lacks the form.
+	 */
+	private function get_source_post_form_definition( $form_id, $post_id ) {
+		$post = get_post( $post_id );
+		if (
+			! $post ||
+			'publish' !== $post->post_status ||
+			! is_post_publicly_viewable( $post ) ||
+			post_password_required( $post ) ||
+			false === strpos( $post->post_content, 'designsetgo/form-builder' )
+		) {
+			return null;
+		}
+
+		$form_block = $this->find_form_block( parse_blocks( $post->post_content ), $form_id );
+
+		return null === $form_block ? null : $this->build_form_definition( $form_block );
+	}
+
+	/**
+	 * Resolve a form that lives outside wp_posts.
+	 *
+	 * Block widgets, templates and template parts still served from theme or
+	 * plugin files, and registered patterns (which templates pull in with
+	 * wp:pattern) never appear in wp_posts. All of them are site-owner
+	 * content. The index is built once and cached, so an unknown form ID costs
+	 * a transient read here rather than a rescan of every template and pattern.
+	 *
+	 * @param string $form_id Form identifier to look up.
+	 * @return array|null Form definition, or null when no such form exists.
+	 */
+	private function get_external_form_definition( $form_id ) {
+		$definitions = get_transient( self::EXTERNAL_DEFINITIONS_CACHE );
+
+		if ( ! is_array( $definitions ) ) {
+			$definitions = array();
+			foreach ( $this->get_external_block_content() as $content ) {
+				if ( ! is_string( $content ) || false === strpos( $content, 'designsetgo/form-builder' ) ) {
+					continue;
+				}
+				foreach ( $this->find_form_blocks( parse_blocks( $content ) ) as $form_block ) {
+					$id = (string) $form_block['attrs']['formId'];
+					if ( ! isset( $definitions[ $id ] ) ) {
+						$definitions[ $id ] = $this->build_form_definition( $form_block );
+					}
+				}
+			}
+			set_transient( self::EXTERNAL_DEFINITIONS_CACHE, $definitions, HOUR_IN_SECONDS );
+		}
+
+		return isset( $definitions[ $form_id ] ) ? $definitions[ $form_id ] : null;
+	}
+
+	/**
+	 * Collect block content that isn't stored as a post.
+	 *
+	 * @return string[] Serialized block content.
+	 */
+	private function get_external_block_content() {
+		$contents = array();
+
+		foreach ( (array) get_option( 'widget_block', array() ) as $widget ) {
+			if ( is_array( $widget ) && isset( $widget['content'] ) ) {
+				$contents[] = $widget['content'];
+			}
+		}
+
+		if ( function_exists( 'get_block_templates' ) ) {
+			foreach ( array( 'wp_template', 'wp_template_part' ) as $template_type ) {
+				foreach ( get_block_templates( array(), $template_type ) as $template ) {
+					$contents[] = $template->content;
+				}
+			}
+		}
+
+		foreach ( \WP_Block_Patterns_Registry::get_instance()->get_all_registered() as $pattern ) {
+			if ( isset( $pattern['content'] ) ) {
+				$contents[] = $pattern['content'];
+			}
+		}
+
+		return $contents;
+	}
+
+	/**
+	 * Recursively collect every form block that carries a form ID.
+	 *
+	 * @param array $blocks Parsed blocks.
+	 * @return array[] Parsed designsetgo/form-builder blocks.
+	 */
+	private function find_form_blocks( $blocks ) {
+		$forms = array();
+
 		foreach ( $blocks as $block ) {
 			if (
 				'designsetgo/form-builder' === $block['blockName'] &&
 				isset( $block['attrs']['formId'] ) &&
-				$block['attrs']['formId'] === $form_id
+				is_string( $block['attrs']['formId'] ) &&
+				'' !== $block['attrs']['formId']
 			) {
-				// parse_blocks() returns only the attributes that were serialized into
-				// the block comment. The editor omits attributes that equal their
-				// declared default, so booleans like `enableEmail` (default true) and
-				// similar may be missing here. Merge in the block-type defaults so
-				// server-side consumers see the same attribute set the editor does.
-				return $this->apply_form_block_defaults( $block['attrs'] );
+				$forms[] = $block;
 			}
 
 			if ( ! empty( $block['innerBlocks'] ) ) {
-				$result = $this->find_form_block_attributes( $block['innerBlocks'], $form_id );
+				$forms = array_merge( $forms, $this->find_form_blocks( $block['innerBlocks'] ) );
+			}
+		}
+
+		return $forms;
+	}
+
+	/**
+	 * Drop the cached index of forms outside wp_posts.
+	 *
+	 * Hooked to widget and theme changes; template edits are covered by
+	 * clear_form_attributes_cache().
+	 */
+	public function clear_external_form_definitions() {
+		delete_transient( self::EXTERNAL_DEFINITIONS_CACHE );
+	}
+
+	/**
+	 * Recursively find a form block with its inner-block schema intact.
+	 *
+	 * @param array  $blocks  Parsed blocks array.
+	 * @param string $form_id Form identifier to match.
+	 * @return array|null Matching parsed block.
+	 */
+	private function find_form_block( $blocks, $form_id ) {
+		foreach ( $blocks as $block ) {
+			if (
+				'designsetgo/form-builder' === $block['blockName'] &&
+				isset( $block['attrs']['formId'] ) &&
+				$form_id === $block['attrs']['formId']
+			) {
+				return $block;
+			}
+
+			if ( ! empty( $block['innerBlocks'] ) ) {
+				$result = $this->find_form_block( $block['innerBlocks'], $form_id );
 				if ( null !== $result ) {
 					return $result;
 				}
@@ -1192,16 +1615,24 @@ class Form_Handler {
 	 * @return array Attributes with block.json defaults filled in for missing keys.
 	 */
 	private function apply_form_block_defaults( $attrs ) {
-		if ( ! class_exists( '\WP_Block_Type_Registry' ) ) {
-			return $attrs;
+		$schemas    = array();
+		$block_type = class_exists( '\WP_Block_Type_Registry' )
+			? \WP_Block_Type_Registry::get_instance()->get_registered( 'designsetgo/form-builder' )
+			: null;
+
+		if ( $block_type && is_array( $block_type->attributes ) ) {
+			$schemas = $block_type->attributes;
+		} elseif ( function_exists( 'wp_json_file_decode' ) ) {
+			$metadata = wp_json_file_decode(
+				dirname( __DIR__, 3 ) . '/src/blocks/form-builder/block.json',
+				array( 'associative' => true )
+			);
+			$schemas  = is_array( $metadata ) && isset( $metadata['attributes'] ) && is_array( $metadata['attributes'] )
+				? $metadata['attributes']
+				: array();
 		}
 
-		$block_type = \WP_Block_Type_Registry::get_instance()->get_registered( 'designsetgo/form-builder' );
-		if ( ! $block_type || ! is_array( $block_type->attributes ) ) {
-			return $attrs;
-		}
-
-		foreach ( $block_type->attributes as $key => $schema ) {
+		foreach ( $schemas as $key => $schema ) {
 			if ( array_key_exists( $key, $attrs ) ) {
 				continue;
 			}
@@ -1214,134 +1645,32 @@ class Form_Handler {
 	}
 
 	/**
-	 * Look up server-defined field types for a form by form ID.
+	 * Extract names of required fields from a form's inner blocks.
 	 *
-	 * Uses parsed block content so validation/sanitization does not rely on
-	 * client-supplied field types.
-	 *
-	 * @param string $form_id Form identifier to look up.
-	 * @return array<string, string> Field types keyed by field name.
+	 * @param array $blocks Parsed inner blocks.
+	 * @return string[] Required field names.
 	 */
-	private function get_form_field_types( $form_id ) {
-		$cache_key = 'dsgo_form_field_types_' . md5( $form_id );
-		$cached    = get_transient( $cache_key );
+	private function extract_required_field_names_from_blocks( $blocks ) {
+		$required_fields = array();
 
-		if ( false !== $cached && is_array( $cached ) ) {
-			return $cached;
-		}
-
-		global $wpdb;
-
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Cached via transient above.
-		$posts = $wpdb->get_results(
-			$wpdb->prepare(
-				"SELECT ID, post_content FROM {$wpdb->posts}
-				WHERE post_content LIKE %s
-				AND post_content LIKE %s
-				AND post_status IN ('publish', 'private')
-				LIMIT 5",
-				'%' . $wpdb->esc_like( 'designsetgo/form-builder' ) . '%',
-				'%' . $wpdb->esc_like( '"formId":"' . $form_id . '"' ) . '%'
-			)
-		);
-
-		if ( empty( $posts ) ) {
-			return array();
-		}
-
-		foreach ( $posts as $post ) {
-			$blocks      = parse_blocks( $post->post_content );
-			$field_types = $this->find_form_field_types( $blocks, $form_id );
-
-			if ( ! empty( $field_types ) ) {
-				set_transient( $cache_key, $field_types, HOUR_IN_SECONDS );
-				return $field_types;
-			}
-		}
-
-		return array();
-	}
-
-	/**
-	 * Look up server-defined allowed values for constrained fields by form ID.
-	 *
-	 * Parallels get_form_field_types() but returns, per field name, the list of
-	 * values the server will accept. Only select/checkbox/hidden fields are
-	 * constrained; all other field types are omitted (unconstrained). Used to
-	 * reject forged option values and hidden-field constants from the client.
-	 *
-	 * @param string $form_id Form identifier to look up.
-	 * @return array<string, string[]> Allowed values keyed by field name.
-	 */
-	private function get_form_field_value_constraints( $form_id ) {
-		$cache_key = 'dsgo_form_field_constraints_' . md5( $form_id );
-		$cached    = get_transient( $cache_key );
-
-		if ( false !== $cached && is_array( $cached ) ) {
-			return $cached;
-		}
-
-		global $wpdb;
-
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Cached via transient above.
-		$posts = $wpdb->get_results(
-			$wpdb->prepare(
-				"SELECT ID, post_content FROM {$wpdb->posts}
-				WHERE post_content LIKE %s
-				AND post_content LIKE %s
-				AND post_status IN ('publish', 'private')
-				LIMIT 5",
-				'%' . $wpdb->esc_like( 'designsetgo/form-builder' ) . '%',
-				'%' . $wpdb->esc_like( '"formId":"' . $form_id . '"' ) . '%'
-			)
-		);
-
-		if ( empty( $posts ) ) {
-			return array();
-		}
-
-		foreach ( $posts as $post ) {
-			$blocks      = parse_blocks( $post->post_content );
-			$constraints = $this->find_form_field_constraints( $blocks, $form_id );
-
-			if ( ! empty( $constraints ) ) {
-				set_transient( $cache_key, $constraints, HOUR_IN_SECONDS );
-				return $constraints;
-			}
-		}
-
-		return array();
-	}
-
-	/**
-	 * Recursively search parsed blocks for a form-builder block and extract
-	 * allowed values for constrained fields.
-	 *
-	 * @param array  $blocks  Parsed blocks array.
-	 * @param string $form_id Form identifier to match.
-	 * @return array<string, string[]> Allowed values keyed by field name.
-	 */
-	private function find_form_field_constraints( $blocks, $form_id ) {
 		foreach ( $blocks as $block ) {
-			if (
-				'designsetgo/form-builder' === $block['blockName'] &&
-				isset( $block['attrs']['formId'] ) &&
-				$block['attrs']['formId'] === $form_id
-			) {
-				return $this->extract_field_value_constraints_from_blocks(
-					isset( $block['innerBlocks'] ) ? $block['innerBlocks'] : array()
-				);
+			$attrs      = isset( $block['attrs'] ) ? $block['attrs'] : array();
+			$field_name = isset( $attrs['fieldName'] ) ? sanitize_text_field( $attrs['fieldName'] ) : '';
+			$field_type = $this->map_block_name_to_field_type( isset( $block['blockName'] ) ? $block['blockName'] : '' );
+
+			if ( $field_name && $field_type && ! empty( $attrs['required'] ) ) {
+				$required_fields[] = $field_name;
 			}
 
 			if ( ! empty( $block['innerBlocks'] ) ) {
-				$result = $this->find_form_field_constraints( $block['innerBlocks'], $form_id );
-				if ( ! empty( $result ) ) {
-					return $result;
-				}
+				$required_fields = array_merge(
+					$required_fields,
+					$this->extract_required_field_names_from_blocks( $block['innerBlocks'] )
+				);
 			}
 		}
 
-		return array();
+		return array_values( array_unique( $required_fields ) );
 	}
 
 	/**
@@ -1404,36 +1733,6 @@ class Form_Handler {
 	}
 
 	/**
-	 * Recursively search parsed blocks for a form-builder block and extract field types.
-	 *
-	 * @param array  $blocks  Parsed blocks array.
-	 * @param string $form_id Form identifier to match.
-	 * @return array<string, string> Field types keyed by field name.
-	 */
-	private function find_form_field_types( $blocks, $form_id ) {
-		foreach ( $blocks as $block ) {
-			if (
-				'designsetgo/form-builder' === $block['blockName'] &&
-				isset( $block['attrs']['formId'] ) &&
-				$block['attrs']['formId'] === $form_id
-			) {
-				return $this->extract_field_types_from_blocks(
-					isset( $block['innerBlocks'] ) ? $block['innerBlocks'] : array()
-				);
-			}
-
-			if ( ! empty( $block['innerBlocks'] ) ) {
-				$result = $this->find_form_field_types( $block['innerBlocks'], $form_id );
-				if ( ! empty( $result ) ) {
-					return $result;
-				}
-			}
-		}
-
-		return array();
-	}
-
-	/**
 	 * Extract field types from a form block's inner blocks.
 	 *
 	 * @param array $blocks Parsed inner blocks.
@@ -1449,6 +1748,15 @@ class Form_Handler {
 
 			if ( $field_name && $field_type ) {
 				$field_types[ $field_name ] = $field_type;
+
+				// form-phone-field renders a companion <select name="{name}_country_code">
+				// unless showCountryCode is turned off (block.json default: on).
+				if (
+					'designsetgo/form-phone-field' === $block_name &&
+					( ! isset( $block['attrs']['showCountryCode'] ) || ! empty( $block['attrs']['showCountryCode'] ) )
+				) {
+					$field_types[ $field_name . '_country_code' ] = 'country_code';
+				}
 			}
 
 			if ( ! empty( $block['innerBlocks'] ) ) {
@@ -1517,6 +1825,9 @@ class Form_Handler {
 	 */
 	public function clear_form_attributes_cache( $post_id ) {
 		$post = get_post( $post_id );
+		if ( $post && in_array( $post->post_type, array( 'wp_template', 'wp_template_part' ), true ) ) {
+			$this->clear_external_form_definitions();
+		}
 		if ( ! $post || false === strpos( $post->post_content, 'designsetgo/form-builder' ) ) {
 			return;
 		}
@@ -1536,6 +1847,7 @@ class Form_Handler {
 				'designsetgo/form-builder' === $block['blockName'] &&
 				isset( $block['attrs']['formId'] )
 			) {
+				delete_transient( self::DEFINITION_CACHE_PREFIX . md5( $block['attrs']['formId'] ) );
 				delete_transient( 'dsgo_form_attrs_v2_' . md5( $block['attrs']['formId'] ) );
 				delete_transient( 'dsgo_form_field_types_' . md5( $block['attrs']['formId'] ) );
 				delete_transient( 'dsgo_form_field_constraints_' . md5( $block['attrs']['formId'] ) );

@@ -110,8 +110,15 @@ designsetgo/
 │   │   └── class-block-styles.php
 │   ├── patterns/             # Pattern registration
 │   │   └── class-pattern-registry.php
-│   ├── abilities/            # WordPress Abilities API
-│   │   └── class-abilities-provider.php
+│   ├── abilities/            # WordPress Abilities API (20 abilities)
+│   │   ├── class-abilities-registry.php   # Auto-discovery + registration
+│   │   ├── class-abstract-ability.php     # Base class for every ability
+│   │   ├── class-block-inserter.php       # Shared insert helper (caps + save)
+│   │   ├── class-block-configurator.php   # Shared update helper (caps + save)
+│   │   ├── info/             # 6 read-only discovery abilities
+│   │   ├── inserters/        # 5 block-insertion abilities
+│   │   ├── configurators/    # 5 block-modification abilities
+│   │   └── settings/         # 4 settings / global-CSS abilities
 │   ├── class-plugin.php      # Main plugin class
 │   ├── class-assets.php      # Asset management
 │   └── class-i18n.php        # Internationalization
@@ -154,9 +161,10 @@ designsetgo/
 │   │   │   └── panel.js
 │   │   └── responsive/       # Responsive visibility
 │   │
-│   ├── styles/               # Global styles
-│   │   ├── style.scss        # Frontend global styles
-│   │   ├── editor.scss       # Editor global styles
+│   ├── style.scss            # Frontend global styles (the REAL entry — webpack's `style-index`)
+│   ├── styles/                # Global editor styles + SCSS partials
+│   │   ├── editor.scss       # Editor global styles (imported by src/index.js)
+│   │   ├── style.scss        # ⚠️ NOT the frontend entry — dead code, nothing imports it. Add frontend styles to top-level src/style.scss instead.
 │   │   ├── admin.scss        # Admin interface styles
 │   │   ├── variables/        # SCSS variables
 │   │   │   ├── _colors.scss
@@ -284,6 +292,8 @@ registerBlockType(metadata.name, {
 #### 3. edit.js - Editor Component
 
 **Purpose:** React component that renders in the block editor.
+
+> **Note:** The snippet below shows the minimal `useBlockProps()` / `InspectorControls` shape only. It predates the Theme 3 Inspector IA — current blocks wrap every custom control in `<DsgoInspectorPanel>` / `<DsgoInspectorPanel.Item>` (Settings → Style → Advanced), not a bare `PanelBody`. See "Editor UX Foundations" below and `src/components/shared/DsgoInspectorPanel/`.
 
 ```javascript
 import { __ } from '@wordpress/i18n';
@@ -790,39 +800,59 @@ describe('Icon Block Edit', () => {
 **Location:** `includes/abilities/`
 
 The Abilities API allows AI agents to programmatically interact with blocks.
+DesignSetGo registers 20 abilities in three categories — `info`, `blocks`,
+and `settings`.
+
+Abilities are **auto-discovered**: `Abilities_Registry` globs
+`includes/abilities/{info,inserters,configurators,settings}/class-*.php`,
+instantiates every concrete `Abstract_Ability` subclass, and registers each
+on the `wp_abilities_api_init` hook. Adding a file to one of those
+directories is all that is required — there is no list to update.
 
 ```php
-// includes/abilities/class-abilities-provider.php
-class Abilities_Provider {
-  public function register_abilities() {
-    register_ability('designsetgo/list-blocks', [
-      'callback' => [$this, 'list_blocks'],
-      'schema' => [...],
-    ]);
+// includes/abilities/info/class-list-blocks.php
+class List_Blocks extends Abstract_Ability {
 
-    register_ability('designsetgo/add-block', [
-      'callback' => [$this, 'add_block'],
-      'schema' => [...],
-    ]);
+  public function get_name(): string {
+    return 'designsetgo/list-blocks';
   }
 
-  public function list_blocks($params) {
-    // Return block information
-    return [
-      'blocks' => $this->get_all_blocks(),
-    ];
+  public function get_config(): array {
+    return array(
+      'label'               => __( 'List DesignSetGo Blocks', 'designsetgo' ),
+      'description'         => __( '...', 'designsetgo' ),
+      'category'            => 'info',
+      'input_schema'        => $this->get_input_schema(),
+      'output_schema'       => $this->get_output_schema(),
+      'permission_callback' => array( $this, 'check_permission_callback' ),
+      'annotations'         => array(
+        'readonly'    => true,
+        'destructive' => false,
+        'idempotent'  => true,
+      ),
+    );
+  }
+
+  public function execute( array $input ): array {
+    return array( 'blocks' => ..., 'total' => ... );
   }
 }
 ```
 
+`Abstract_Ability::register()` normalises the config (moving
+`show_in_rest`, `public`, `annotations`, and `keywords` under `meta`, which
+is where `WP_Ability` expects them) and then calls `wp_register_ability()`.
+The call is made indirectly so Plugin Check's static "requires WP 6.9" scan
+does not flag a function that is already runtime-gated.
+
 **Usage by AI:**
 ```bash
-curl -X GET http://site.com/wp-json/wp-abilities/v1/designsetgo/list-blocks/run \
-  -u "user:pass" \
-  -d '{"category": "all"}'
+# readonly abilities route to GET
+curl -X GET "http://site.com/wp-json/wp-abilities/v1/designsetgo/list-blocks/run?group=containers" \
+  -u "user:pass"
 ```
 
-See [ABILITIES-API.md](ABILITIES-API.md) for complete documentation.
+See [ABILITIES-API.md](api/ABILITIES-API.md) for complete documentation.
 
 ## Key Architectural Decisions
 
@@ -950,7 +980,7 @@ New blocks import from these canonical paths instead of copying code. The `src/h
 ### Adding a New Block
 
 1. Create directory: `src/blocks/my-block/`
-2. Copy template from `docs/BLOCK-TEMPLATE-EDIT.js`
+2. Copy template from `docs/templates/BLOCK-TEMPLATE-EDIT.js`
 3. Create `block.json` with metadata
 4. Implement `edit.js` and `save.js`
 5. Add styles in `style.scss`
@@ -968,10 +998,11 @@ New blocks import from these canonical paths instead of copying code. The `src/h
 
 ### Adding Global Styles
 
-1. Add to `src/styles/style.scss` for frontend
+1. Add to `src/style.scss` (top-level) for frontend — this is webpack's real `style-index` entry. **Not** `src/styles/style.scss`, which nothing imports.
 2. Add to `src/styles/editor.scss` for editor
 3. Use SCSS variables from `src/styles/variables/`
 4. Scope to plugin blocks when possible
+5. Verify: `grep -i "class-name" build/style-index.css`
 
 ## Performance Considerations
 
@@ -1007,9 +1038,9 @@ Each block is compiled separately:
 - [GETTING-STARTED.md](GETTING-STARTED.md) - Setup guide
 - [CONTRIBUTING.md](../CONTRIBUTING.md) - Contribution workflow
 - [../.claude/CLAUDE.md](../.claude/CLAUDE.md) - Development patterns
-- [TESTING.md](TESTING.md) - Testing guide
+- [testing/TESTING.md](testing/TESTING.md) - Testing guide
 - [Block Editor Handbook](https://developer.wordpress.org/block-editor/) - Official docs
 
 ---
 
-**Last Updated:** 2025-11-15 | **Version:** 1.4.1 | **WordPress:** 6.7+
+**WordPress:** 6.7+ (tested to 6.9 via `.wp-env.json`)

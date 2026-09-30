@@ -28,11 +28,18 @@ Before adding a pattern to a block, check `src/hooks/` and `src/components/share
 
 - `useUniqueBlockId({ clientId, attributeName, value, setAttributes, prefix?, length? })` — seeds a stable id attribute from clientId.
 - `useBlockColors({ attributes, setAttributes, entries })` — wraps `ColorGradientSettingsDropdown` boilerplate.
-- `useTablistKeyboard({ count, activeIndex, onChange, orientation? })` — ARIA tablist keyboard nav.
+- `useTablistKeyboard({ itemCount, onIndexChange, orientation?, focusItem? })` — WAI-ARIA tablist keyboard nav (arrows/Home/End, wrapping) for parents of tab-like children: tabs, slider, scroll-slides, accordion, image-accordion.
+- `useIconDefaults()` — resolves theme-level icon size/style defaults from `settings.custom.designsetgo.*`.
 - `cssVars(attributes, map)` — pure attribute → CSS-var inline-style mapper (in `src/utils/`).
 - `<DsgoInspectorPanel>` — `ToolsPanel` wrapper enforcing the 3-panel inspector convention (Settings / Style / Advanced).
 - `<DsgoBlockPlaceholder>` — first-insert wizard for compound blocks.
-- `<DsgoChildToolbar>` — Add/Duplicate/Move/Remove for child blocks of compound parents.
+- `<DsgoChildToolbar>` — Add/Duplicate/Move/Remove for child blocks of compound parents, rendered in `<BlockControls>`.
+- `<DsgoJustificationToolbar>` + `getJustificationClass()` — see "Horizontal positioning" below.
+
+**Editor interaction conventions:**
+
+- *Toolbar-led* (default): Add/Remove/Reorder live in `<BlockControls>` via `<DsgoChildToolbar>`.
+- *Canvas-led*: an inline `+` may stay on the canvas for tab/slide-like blocks where child position is visually meaningful — but hide it unless `.is-selected`, `.has-child-selected`, `:hover`, or `:focus-within` on the block wrapper. Destructive and reorder actions still belong in the toolbar.
 
 ### Variations vs. new blocks
 
@@ -51,9 +58,9 @@ For sibling blocks that already exist and meet the "1–3 attribute difference +
 - Per-item context: `postId` + `postType` for Posts (matches core blocks); `designsetgo/currentItemId` + `designsetgo/currentItemType` for users/terms.
 - IAPI store: `'designsetgo/query'`. Actions: `loadMore`, `setFilter`, `setFilterDebounced`, `toggleFilter`, `removeActiveFilter`, `resetAll`.
 - Filter hooks: `designsetgo_query_args` (all sources), `designsetgo/query/{queryId}/args` (scoped — fires after the global hook).
-- URL params: `q`, `sort`, `filter_<taxonomy>`. Extend via `designsetgo_query_url_params` filter.
-- Frontend data contract: `[data-dsgo-query-id]` on the wrapper; `[data-dsgo-blobs-for]` sibling holds attributes + innerBlocks JSON blobs for IAPI requests.
-- See `.claude/docs/QUERY-BLOCK-GUIDE.md` for recipes + extension points.
+- URL params: `q`, `sort`, `filter_<taxonomy>`. Extend via `designsetgo_query_url_params` filter. Scoped per Query on multi-Query pages — see "URL param scoping" below.
+- Frontend data contract: `[data-dsgo-query-id]` on the wrapper; `[data-dsgo-blobs-for]` carries a **signed refresh source** (`data-dsgo-refresh-source`, base64 of attributes + innerBlocks + source post, and an HMAC `data-dsgo-signature`). The public `/query/render` route renders only a definition whose signature verifies — never caller-supplied settings — so it works wherever the query sits (post content, template, template part, synced pattern, widget). A query inside a post's content is limited to people who can see that post. `DesignSetGo\Blocks\Query\RefreshSource` owns signing, verification and the `the_content` source tracking. Editor previews use `/query/render-preview` (`edit_posts`, post type must be viewable or editable by the user) and must never emit a signed source. Visitors get no REST nonce (a stale one on a cached page is rejected by core before the route runs).
+- See [QUERY-BLOCK-GUIDE.md](docs/QUERY-BLOCK-GUIDE.md) for recipes + extension points.
 
 ### Query block family (Dynamic Query v2.2)
 
@@ -92,7 +99,33 @@ For sibling blocks that already exist and meet the "1–3 attribute difference +
 - `include_children` field on each `taxQuery` leaf clause — boolean, defaults `true`. Pass-through to WP_Query `tax_query`.
 - `<ClauseGroupShell>` (`src/blocks/query/components/ClauseGroupShell.js`) — shared recursive group chrome (relation selector, + Clause, + Group, Remove group). Used by both TaxQueryBuilder and MetaQueryBuilder via `renderClause` render prop.
 - Query Monitor panel: `includes/class-query-qm-collector.php` + `includes/class-query-qm-output.php`. Loaded only when `defined('QM_VERSION')`. Collects data via `designsetgo_query_did_render` action fired from `render-posts.php` after each WP_Query.
-- Dynamic CSS style bindings: `dsgoStyleBinding` global attribute (`src/extensions/style-binding/filters.js`) maps CSS property names (including custom properties `--foo`) → binding source+key. PHP: `DesignSetGo\StyleBinding` (`includes/class-style-binding.php`) resolves via `designsetgo_style_binding_resolve` filter and injects via `WP_HTML_Tag_Processor`. Honours `$GLOBALS['designsetgo_parent_stack']` for nested loop context. Dangerous values (`url(`, `expression(`, `javascript:`) rejected.
+- Dynamic CSS style bindings: `dsgoStyleBinding` global attribute (`src/extensions/style-binding/filters.js`) maps CSS property names (including custom properties `--foo`) → binding source+key. PHP: `DesignSetGo\StyleBinding` (`includes/features/class-style-binding.php`) resolves via `designsetgo_style_binding_resolve` filter and injects via `WP_HTML_Tag_Processor`. Honours `$GLOBALS['designsetgo_parent_stack']` for nested loop context. Dangerous values (`url(`, `expression(`, `javascript:`) rejected.
+
+### Query block family — URL param scoping (2.8.3)
+
+- With 2+ Queries on a page, filter controls write `{key}__{queryId}` (`q__qa1b2c3d4`, `filter_category__qa1b2c3d4[]`); with one they write plain keys. JS decides from the page's distinct `[data-dsgo-query-region]` count; PHP from `designsetgo_query_known_ids()` (current post content + resolved template + Queries rendered so far). REST refresh gets the page's answer as `multiQuery`.
+- One rule set, two mirrors: `src/blocks/query/param-scoping.php` (key rules, `designsetgo_query_owned_request_params()`, page param) + `filter-links.php` (no-JS hidden inputs, chip/Reset hrefs) ↔ `src/blocks/query/url-scope.js`. Change one, change the other. Scoped for this Query wins; scoped for another is never read; bare applies to every Query; an EMPTY scoped key hides a bare value from one Query only.
+- `designsetgo_query_split_param_key()` treats the text after the last `__` as a Query id only if it's the caller's id, a known id, or generated-shaped (`q`+8 hex, `q-`+10 hex) — so `filter_my__tax` stays bare.
+- Pagination: `qpage__{queryId}` on multi-Query pages, WordPress `paged` otherwise. `designsetgo_query_current_page()` reads own `qpage` first.
+- JS computes every control/chip/Reset URL from `window.location` at click time (`dsgoFilterUrl()` in view.js) and writes it with `replaceState` BEFORE the fetch, so a second Query's interaction mid-flight doesn't overwrite the first. Server chip/Reset hrefs are no-JS fallbacks only. WordPress pagination links write `filter_x[0]=`; `normalizeListKeys()` / `collectParams()` accept it.
+- Opt-out: `designsetgo_query_scope_params` → false makes controls write bare keys everywhere (shared filters, pre-2.8.3 behaviour); scoped keys are still read.
+- Both new PHP files are in the webpack copy patterns WITHOUT `noErrorOnMissing`: render-helpers.php and query-filter/render.php require them unconditionally.
+
+### WooCommerce surface (Plan 8)
+
+See [`docs/plans/2026-08-17-woocommerce-surface.md`](../docs/plans/2026-08-17-woocommerce-surface.md).
+
+- **Use WooCommerce's own blocks first.** This is "does WordPress already provide this?" applied to Woo, and it is the governing rule here. Verified by spike, all working with no DSGo code: `woocommerce/product-price`, `product-sku`, `product-rating`, `product-image`, `product-stock-indicator`, `product-sale-badge`, and `product-button` render correctly **inside a `designsetgo/query` loop** (they read the `postId` context `render-posts.php` supplies); `woocommerce/mini-cart` is a standalone cart count + drawer; `woocommerce/add-to-cart-with-options` is a full add-to-cart family **including variation, quantity, and grouped-product selectors**; `woocommerce/product-filters` is a full filter UI. Do NOT rebuild any of these.
+- **DSGo therefore ships no cart blocks, no add-to-cart block, and no product filter UI.** That is deliberate, not an omission — see Plan 8's D0.
+- Six bindings sources in `includes/dynamic-tags/class-dynamic-tags-sources-woo.php`, registered only when Woo is active, in a `woocommerce` registry group: `designsetgo/woo-price-html`, `woo-price`, `woo-regular-price`, `woo-discount-percent`, `woo-stock-quantity`, `woo-average-rating`. They take **no `key` arg**.
+- These exist for what Woo exposes through no block: **raw scalars for `dsgoStyleBinding`**. A stock bar is `progress-bar` + `--dsgo-progress` bound to `woo-stock-quantity` — the fill reads `--dsgo-progress` as a raw count (not a percentage) against `--dsgo-progress-max` (default `100`; set it to a low-stock threshold via a second binding or a theme rule to scale the bar), and `showPercentage`'s label cannot follow the bound value, so turn it off on a bound bar.
+- **Null, not zero.** Unmanaged stock, an unreviewed product, and a non-discounted product all return `null` — a zero would render a stock bar as empty-but-present, which is a different and wrong claim.
+- `get_price()` returns the **minimum** for variable products. Use `woo-price-html` (or Woo's block) when a range matters.
+- `StyleBinding::resolve()`'s `default` branch now delegates to any registered `designsetgo/`-prefixed bindings source. The `key` requirement applies only to `StyleBinding::KEYED_SOURCES` (post-meta / acf / metabox / pods / jetengine). Consequence: `post-*` and `archive-*` sources work in style bindings too.
+- Never reimplement Woo formatting — prices, labels, stock strings, and add-to-cart URLs come from the product API. If DSGo is formatting money, that's a bug.
+- **Product queries**: `src/blocks/query/render-woo.php` adds catalog visibility (`wooCatalogVisibility`, default true), `wooFeatured`, `wooOnSale`, `wooStockStatus`, and consumes the URL params Woo's filter blocks emit (`min_price`/`max_price`, `filter_stock_status`, `rating_filter`, `filter_<attr>`/`query_type_<attr>`) so `woocommerce/product-filters` can drive a DSGo loop. Woo strips `pa_` in URLs, so `filter_color` → `pa_color`; slugs that are already real taxonomies are left to the generic handler so the two never double-apply.
+- **New PHP under `src/blocks/query/` must be added to the webpack copy patterns.** Production loads these from `build/blocks/query/`, not `src/`, so an uncopied file is silently inert — `file_exists()` guards turn it into a no-op rather than an error. Query tests load from `build/` with `assertFileExists()` precisely to catch this.
+- Tests need real WooCommerce: `.wp-env.json` pins 11.0.1, and `tests/phpunit/bootstrap.php` must both require the plugin on `muplugins_loaded` **and** run `WC_Install::install()`. Without those, Woo tests silently *skip* while the suite reports OK. Fixtures: `DesignSetGo_Woo_Product_Factory`.
 
 ### Inspector IA (Theme 3)
 
@@ -196,8 +229,19 @@ export default [ v1 ];
 
 ### Style Imports (MANDATORY)
 
-Add to `src/style.scss` (frontend — the real webpack `style-index` entry, see `webpack.config.js`) AND `src/styles/editor.scss` (editor). `src/styles/style.scss` looks like the frontend entry but is dead code — nothing imports it; don't add to it.
+Global styles (extensions, shared primitives) go in `src/style.scss` (frontend — the real webpack `style-index` entry, see `webpack.config.js`) AND `src/styles/editor.scss` (editor). `src/styles/style.scss` looks like the frontend entry but is dead code — nothing imports it; don't add to it.
 Verify: `grep -i "class-name" build/style-index.css`
+
+**Per-block styles ship via `block.json`, and the two fields are not interchangeable:**
+
+```json
+"editorStyle": "file:./index.css",
+"style": "file:./style-index.css"
+```
+
+`index.js` imports both `editor.scss` and `style.scss`, so webpack's `blocks/{slug}/index` entry emits a **combined** `index.css`. A separate entry emits `blocks/{slug}/style-index.css` from `style.scss` alone. `editorStyle` wants the combined bundle; `style` must be `style-index.css`. Pointing `style` at `index.css` ships every editor-only rule to the front end — dead weight at best, and at worst it wins the cascade. That is what broke Timeline's scroll reveal (#568): `timeline-item/editor.scss`'s `opacity: 1 !important` reached the front end and defeated the hidden starting state. It also put a dashed debug border on Image Accordion and a grey 2px border on every Scrolling Gallery image.
+
+So: anything scoped to `.is-selected`, `.block-editor-*`, `.editor-styles-wrapper`, a placeholder, or an authoring affordance belongs in `editor.scss` and **nowhere else**. `tests/unit/block-schema-validation.test.js` pins the `block.json` half of this.
 
 ### Pre-Commit
 
@@ -205,7 +249,8 @@ Verify: `grep -i "class-name" build/style-index.css`
 npm run build
 npm run lint:js
 npm run lint:css
-npm run lint:php
+npm run lint:php   # phpcs only
+composer analyse   # PHPStan — separate from lint:php, and CI runs it
 # Test editor + frontend + responsive
 # Check browser console for errors
 ```
@@ -243,32 +288,6 @@ Instead follow the `core/buttons` model:
 
 Shared primitives: `getJustificationClass()` (`src/utils/justification.js`) and `<DsgoJustificationToolbar>` (`src/components/shared/DsgoJustificationToolbar`).
 
-## Shared Authoring Primitives (Theme 5/6)
-
-Canonical homes: `src/hooks/` for hooks, `src/components/shared/` for
-editor-only React components. Before adding a pattern to a block, check
-these directories; the second time you write the same pattern, extract it.
-
-- **`useTablistKeyboard`** (`src/hooks/useTablistKeyboard.js`) — WAI-ARIA
-  tablist keyboard nav (ArrowLeft/Right/Up/Down/Home/End, with wrapping)
-  for parent blocks that manage tab-like children. Pass `{ itemCount,
-  orientation, onIndexChange, focusItem }`. Use in tabs, slider,
-  scroll-slides, accordion, image-accordion.
-- **`<DsgoChildToolbar>`** (`src/components/shared/DsgoChildToolbar/`) —
-  Add/Duplicate/Move/Remove controls for a parent block's children,
-  rendered inside `<BlockControls>`. Preferred over bespoke inline
-  canvas buttons; keeps authoring a11y consistent across compound blocks.
-
-**Editor interaction conventions (Theme 5):**
-
-- *Toolbar-led*: Add/Remove/Reorder live in `<BlockControls>` via
-  `<DsgoChildToolbar>`. Default for most compound blocks.
-- *Canvas-led*: Inline `+` may stay on the canvas for tab/slide-like
-  blocks where child position is visually meaningful — but hide it
-  unless `.is-selected`, `.has-child-selected`, `:hover`, or
-  `:focus-within` on the block wrapper. Destructive and reorder
-  actions still belong in the toolbar.
-
 ## Container Width Pattern
 
 **Two-div structure** (outer: full-width/backgrounds, inner: constrained):
@@ -292,10 +311,12 @@ these directories; the second time you write the same pattern, extract it.
 
 ## Documentation
 
-- [REFACTORING-GUIDE.md](.claude/docs/REFACTORING-GUIDE.md)
-- [FSE-COMPATIBILITY-GUIDE.md](.claude/docs/FSE-COMPATIBILITY-GUIDE.md)
-- [EDITOR-STYLING-GUIDE.md](.claude/docs/EDITOR-STYLING-GUIDE.md)
-- [KSES-ALLOWLIST-GUIDE.md](.claude/docs/KSES-ALLOWLIST-GUIDE.md)
+- [REFACTORING-GUIDE.md](docs/REFACTORING-GUIDE.md)
+- [FSE-COMPATIBILITY-GUIDE.md](docs/FSE-COMPATIBILITY-GUIDE.md)
+- [EDITOR-STYLING-GUIDE.md](docs/EDITOR-STYLING-GUIDE.md)
+- [KSES-ALLOWLIST-GUIDE.md](docs/KSES-ALLOWLIST-GUIDE.md)
+- [QUERY-BLOCK-GUIDE.md](docs/QUERY-BLOCK-GUIDE.md)
+- [Project docs index](../docs/README.md)
 - [Block Editor Handbook](https://developer.wordpress.org/block-editor/)
 
 ## Version Control
@@ -315,4 +336,4 @@ Branch prefixes should start with `claude/`
 As you work on an issue, add notes to memory, .claude/claude-memory.md, create an agent ID or session ID so as to not confuse other agents.
 ---
 
-**Updated**: 2026-03-04 | **Version**: 1.2.0 | **WP**: 6.4+
+**Updated**: 2026-09-16 | **Plugin**: 2.7.5 | **Requires**: WP 6.7+, PHP 7.4+

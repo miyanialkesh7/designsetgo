@@ -22,7 +22,7 @@ if ( ! function_exists( 'designsetgo_render_breadcrumbs' ) ) {
 	 * @param array    $attributes Block attributes.
 	 * @param string   $content    Inner block content.
 	 * @param WP_Block $block      Block instance.
-	 * @return void
+	 * @return string|void Rendered breadcrumb markup or no output.
 	 */
 	function designsetgo_render_breadcrumbs( $attributes, $content, $block ) {
 		// Check if we should hide breadcrumbs on homepage.
@@ -52,9 +52,8 @@ if ( ! function_exists( 'designsetgo_render_breadcrumbs' ) ) {
 		// Build wrapper attributes.
 		$wrapper_attributes = get_block_wrapper_attributes(
 			array(
-				'class'                 => implode( ' ', $classes ),
-				'aria-label'            => __( 'Breadcrumb', 'designsetgo' ),
-				'data-dsgo-breadcrumbs' => wp_json_encode( $trail ),
+				'class'      => implode( ' ', $classes ),
+				'aria-label' => __( 'Breadcrumb', 'designsetgo' ),
 			)
 		);
 
@@ -69,11 +68,11 @@ if ( ! function_exists( 'designsetgo_render_breadcrumbs' ) ) {
 				<?php foreach ( $trail as $index => $item ) : ?>
 					<li class="<?php echo esc_attr( 'dsgo-breadcrumbs__item' . ( ! empty( $item['is_current'] ) ? ' dsgo-breadcrumbs__item--current' : '' ) ); ?>">
 						<?php if ( empty( $item['is_current'] ) || ! empty( $attributes['linkCurrent'] ) ) : ?>
-							<a href="<?php echo esc_url( $item['url'] ); ?>" class="dsgo-breadcrumbs__link">
+							<a href="<?php echo esc_url( $item['url'] ); ?>" class="dsgo-breadcrumbs__link"<?php echo ! empty( $item['is_current'] ) ? ' aria-current="page"' : ''; ?>>
 								<?php echo esc_html( $item['title'] ); ?>
 							</a>
 						<?php else : ?>
-							<span class="dsgo-breadcrumbs__text">
+							<span class="dsgo-breadcrumbs__text" aria-current="page">
 								<?php echo esc_html( $item['title'] ); ?>
 							</span>
 						<?php endif; ?>
@@ -84,7 +83,61 @@ if ( ! function_exists( 'designsetgo_render_breadcrumbs' ) ) {
 					<?php endif; ?>
 				<?php endforeach; ?>
 			</ol>
-		</nav><?php
+			</nav>
+			<?php
+			designsetgo_render_breadcrumbs_schema( $trail, $block );
+	}
+}
+
+if ( ! function_exists( 'designsetgo_render_breadcrumbs_schema' ) ) {
+	/**
+	 * Print the BreadcrumbList JSON-LD for the page being viewed.
+	 *
+	 * Rendered server-side so crawlers that don't run JavaScript still see it.
+	 * Only a trail for the queried post describes this page — a breadcrumbs
+	 * block inside a Query loop describes its item, not the page — and only
+	 * the first one prints, so a header and a footer copy don't both emit it.
+	 *
+	 * @param array    $trail Breadcrumb items.
+	 * @param WP_Block $block Block instance.
+	 */
+	function designsetgo_render_breadcrumbs_schema( array $trail, $block ) {
+		$post_id = isset( $block->context['postId'] ) ? (int) $block->context['postId'] : 0;
+
+		if ( did_action( 'designsetgo_breadcrumbs_schema_printed' ) || ! is_singular() || get_queried_object_id() !== $post_id ) {
+			return;
+		}
+
+		/**
+		 * Whether the Breadcrumbs block prints BreadcrumbList JSON-LD.
+		 *
+		 * SEO plugins such as Yoast SEO and Rank Math print their own; return
+		 * false to leave it to them.
+		 *
+		 * @since 2.8.3
+		 *
+		 * @param bool  $enabled Default true.
+		 * @param array $trail   Breadcrumb items (title, url).
+		 */
+		if ( ! apply_filters( 'designsetgo_breadcrumbs_schema_enabled', true, $trail ) ) {
+			return;
+		}
+
+		$schema = designsetgo_get_breadcrumb_schema( $trail );
+		$json   = $schema ? wp_json_encode( $schema, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE ) : false;
+
+		if ( false === $json ) {
+			return;
+		}
+
+		/**
+		 * Fires once the breadcrumb JSON-LD has been printed for this request.
+		 */
+		do_action( 'designsetgo_breadcrumbs_schema_printed' );
+
+		// Same guard as SchemaOutput::render(): a `</script>` inside a title
+		// would otherwise close the element early.
+		echo '<script type="application/ld+json">' . str_replace( '</', '<\/', $json ) . '</script>'; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- wp_json_encode() output with script-closing sequences neutralised.
 	}
 }
 

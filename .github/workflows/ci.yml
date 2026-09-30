@@ -21,7 +21,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v7
         with:
-          node-version: 20.x
+          node-version: 24.x
           cache: 'npm'
 
       - name: Install dependencies
@@ -113,17 +113,30 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v7
         with:
-          node-version: 20.x
+          node-version: 24.x
           cache: 'npm'
 
       - name: Install dependencies
         run: npm ci
 
       - name: Run JavaScript linter
-        run: npm run lint:js --if-present || echo "⚠️ JS linting not configured"
+        run: npm run lint:js --if-present
 
       - name: Run CSS linter
-        run: npm run lint:css --if-present || echo "⚠️ CSS linting not configured"
+        run: npm run lint:css --if-present
+
+      - name: Check the generated shape-divider list is current
+        # The list is generated from src/blocks/section/utils/shape-dividers.js
+        # and committed, so the abilities enum cannot drift from the shapes the
+        # editor actually offers. Committed rather than read from build/ at
+        # runtime: a missing artifact would leave the enum empty, and an empty
+        # enum accepts nothing — silently.
+        run: |
+          npm run generate:shape-enum
+          if ! git diff --exit-code includes/abilities/generated/shape-dividers.php; then
+            echo "::error::shape-dividers.php is stale. Run: npm run generate:shape-enum"
+            exit 1
+          fi
 
       - name: Run JavaScript unit tests
         run: npm run test:unit -- --ci
@@ -217,7 +230,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v7
         with:
-          node-version: 20.x
+          node-version: 24.x
 
       - name: Install dependencies
         run: npm ci
@@ -281,7 +294,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v7
         with:
-          node-version: 20.x
+          node-version: 24.x
           cache: 'npm'
 
       - name: Setup PHP ${{ matrix.php }}

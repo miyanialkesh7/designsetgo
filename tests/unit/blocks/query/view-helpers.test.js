@@ -2,9 +2,11 @@
  * Unit tests for src/blocks/query/view-helpers.js.
  *
  * Covers the framework-agnostic pieces of the Interactivity API view module:
- * URL collection, filter action URL transforms, observer bookkeeping, and the
+ * URL collection, observer bookkeeping, and the
  * accessibility helpers (feed position stamping + result-count announcements).
  */
+
+/* global MouseEvent */
 import '@testing-library/jest-dom';
 
 import {
@@ -13,9 +15,15 @@ import {
 	stampFeedPositions,
 	announceResultCount,
 	collectParams,
-	applyToggleFilter,
-	applySetFilter,
-	applyResetFilters,
+	itemContainerSelector,
+	extractRenderedItems,
+	notifyContentUpdated,
+	notifyItemsAppended,
+	markHandledEvent,
+	isHandledEvent,
+	resetHandledEvents,
+	readRefreshSource,
+	buildRefreshRequest,
 } from '../../../../src/blocks/query/view-helpers.js';
 
 /**
@@ -35,6 +43,13 @@ function resetBody() {
 }
 
 describe('collectParams', () => {
+	it('reads indexed list keys as lists', () => {
+		const url = new URL(
+			'https://example.com/?filter_tag[0]=a&filter_tag[1]=b'
+		);
+		expect(collectParams(url)).toEqual({ filter_tag: ['a', 'b'] });
+	});
+
 	it('extracts filter_* params into an object', () => {
 		const url = new URL('https://example.com/archive?filter_category=news');
 		expect(collectParams(url)).toEqual({ filter_category: 'news' });
@@ -69,95 +84,62 @@ describe('collectParams', () => {
 		);
 		expect(collectParams(url)).toEqual({ filter_category: 'news' });
 	});
-});
 
-describe('applyToggleFilter', () => {
-	it('adds a value when checked=true and not present', () => {
-		const url = new URL('https://example.com/');
-		const next = applyToggleFilter(url, 'filter_tag', 'news', true);
-		expect(next.searchParams.getAll('filter_tag[]')).toEqual(['news']);
-	});
+	// Query param scoping: query-filter/render.php now renders `name`
+	// attributes already scoped to their own query
+	// (`filter_category__{queryId}`, `q__{queryId}`, `sort__{queryId}`), so a
+	// live page's URL carries the scoped key once a filter is used. This must
+	// reach the REST payload unchanged — the server resolves it the same way
+	// it resolves first paint's $_GET (see
+	// designsetgo_query_extract_params_from_request()).
+	describe('query-scoped keys', () => {
+		it('collects a scoped filter_* key under its full (scoped) name', () => {
+			const url = new URL(
+				'https://example.com/?filter_category__qa1b2c3d=news'
+			);
+			expect(collectParams(url)).toEqual({
+				filter_category__qa1b2c3d: 'news',
+			});
+		});
 
-	it('appends to existing array values without duplicates', () => {
-		const url = new URL('https://example.com/?filter_tag[]=news');
-		const next = applyToggleFilter(url, 'filter_tag', 'events', true);
-		expect(next.searchParams.getAll('filter_tag[]')).toEqual([
-			'news',
-			'events',
-		]);
-	});
+		it('collects scoped q and sort keys', () => {
+			const url = new URL(
+				'https://example.com/?q__qa1b2c3d=hello&sort__qa1b2c3d=date.ASC'
+			);
+			expect(collectParams(url)).toEqual({
+				q__qa1b2c3d: 'hello',
+				sort__qa1b2c3d: 'date.ASC',
+			});
+		});
 
-	it('dedupes when toggling the same value back on', () => {
-		const url = new URL('https://example.com/?filter_tag[]=news');
-		const next = applyToggleFilter(url, 'filter_tag', 'news', true);
-		expect(next.searchParams.getAll('filter_tag[]')).toEqual(['news']);
-	});
+		it('keeps two queries’ same-named scoped filters independent', () => {
+			const url = new URL(
+				'https://example.com/?filter_category__qaaa=news&filter_category__qbbb=sports'
+			);
+			expect(collectParams(url)).toEqual({
+				filter_category__qaaa: 'news',
+				filter_category__qbbb: 'sports',
+			});
+		});
 
-	it('removes the value when checked=false', () => {
-		const url = new URL(
-			'https://example.com/?filter_tag[]=news&filter_tag[]=events'
-		);
-		const next = applyToggleFilter(url, 'filter_tag', 'news', false);
-		expect(next.searchParams.getAll('filter_tag[]')).toEqual(['events']);
-	});
+		it('coerces a scoped ?key[]=v array the same as a bare one', () => {
+			const url = new URL(
+				'https://example.com/?filter_tag__qa1b2c3d[]=a&filter_tag__qa1b2c3d[]=b'
+			);
+			expect(collectParams(url)).toEqual({
+				filter_tag__qa1b2c3d: ['a', 'b'],
+			});
+		});
 
-	it('strips paged and page params', () => {
-		const url = new URL(
-			'https://example.com/?paged=3&page=5&filter_tag[]=news'
-		);
-		const next = applyToggleFilter(url, 'filter_tag', 'events', true);
-		expect(next.searchParams.has('paged')).toBe(false);
-		expect(next.searchParams.has('page')).toBe(false);
-	});
-
-	it('does not mutate the input URL', () => {
-		const url = new URL('https://example.com/?filter_tag[]=news');
-		const original = url.toString();
-		applyToggleFilter(url, 'filter_tag', 'events', true);
-		expect(url.toString()).toBe(original);
-	});
-});
-
-describe('applySetFilter', () => {
-	it('sets the param to the given value', () => {
-		const url = new URL('https://example.com/');
-		const next = applySetFilter(url, 'q', 'hello');
-		expect(next.searchParams.get('q')).toBe('hello');
-	});
-
-	it('removes the param when value is an empty string', () => {
-		const url = new URL('https://example.com/?q=hello');
-		const next = applySetFilter(url, 'q', '');
-		expect(next.searchParams.has('q')).toBe(false);
-	});
-
-	it('strips paged and page params', () => {
-		const url = new URL('https://example.com/?q=x&paged=3&page=9');
-		const next = applySetFilter(url, 'q', 'hello');
-		expect(next.searchParams.has('paged')).toBe(false);
-		expect(next.searchParams.has('page')).toBe(false);
-	});
-
-	it('overwrites an existing value (not append)', () => {
-		const url = new URL('https://example.com/?sort=date.ASC');
-		const next = applySetFilter(url, 'sort', 'title.ASC');
-		expect(next.searchParams.getAll('sort')).toEqual(['title.ASC']);
-	});
-});
-
-describe('applyResetFilters', () => {
-	it('strips all filter_*, q, sort, paged, page', () => {
-		const url = new URL(
-			'https://example.com/?filter_category=news&filter_tag[]=a&q=x&sort=date&paged=2&page=5&utm=keep'
-		);
-		const next = applyResetFilters(url);
-		expect(next.searchParams.has('filter_category')).toBe(false);
-		expect(next.searchParams.has('filter_tag[]')).toBe(false);
-		expect(next.searchParams.has('q')).toBe(false);
-		expect(next.searchParams.has('sort')).toBe(false);
-		expect(next.searchParams.has('paged')).toBe(false);
-		expect(next.searchParams.has('page')).toBe(false);
-		expect(next.searchParams.get('utm')).toBe('keep');
+		it('still collects the bare key alongside a scoped one for a different query', () => {
+			const url = new URL(
+				'https://example.com/?filter_category=legacy&filter_category__qbbb=sports'
+			);
+			expect(collectParams(url)).toEqual({
+				filter_category: 'legacy',
+				filter_category__qbbb: 'sports',
+			});
+		});
 	});
 });
 
@@ -273,5 +255,326 @@ describe('disconnectSentinelObservers', () => {
 
 	it('handles null root without throwing', () => {
 		expect(() => disconnectSentinelObservers(null)).not.toThrow();
+	});
+});
+
+describe('extractRenderedItems', () => {
+	/**
+	 * @param {string} html Region markup to parse.
+	 * @return {Document} Parsed document.
+	 */
+	function parse(html) {
+		return new window.DOMParser().parseFromString(html, 'text/html');
+	}
+
+	it('reads the grid host\u2019s items', () => {
+		const doc = parse(
+			`<ul ${'data-dsgo-query-results-role="container" data-dsgo-query-id="q1"'}>` +
+				'<li class="dsgo-query__item">A</li>' +
+				'<li class="dsgo-query__item">B</li>' +
+				'</ul>'
+		);
+
+		const items = extractRenderedItems(doc, 'q1');
+		expect(items).toHaveLength(2);
+		expect(items[0].textContent).toBe('A');
+	});
+
+	it('reads a carousel host\u2019s items, which carry no item class', () => {
+		// A non-grid host renders each item as a bare designsetgo/slide, so
+		// matching on .dsgo-query__item would find nothing at all.
+		const doc = parse(
+			'<div class="dsgo-slider__track" ' +
+				'data-dsgo-query-results-role="container" data-dsgo-query-id="q2">' +
+				'<div class="dsgo-slide">A</div>' +
+				'<div class="dsgo-slide">B</div>' +
+				'<div class="dsgo-slide">C</div>' +
+				'</div>'
+		);
+
+		const items = extractRenderedItems(doc, 'q2');
+		expect(items).toHaveLength(3);
+		expect(items.every((el) => el.classList.contains('dsgo-slide'))).toBe(
+			true
+		);
+	});
+
+	it('keeps group sections intact rather than flattening them', () => {
+		const doc = parse(
+			'<ul data-dsgo-query-results-role="container" data-dsgo-query-id="q3">' +
+				'<section class="dsgo-query-group">' +
+				'<li class="dsgo-query__item">A</li>' +
+				'</section>' +
+				'</ul>'
+		);
+
+		const items = extractRenderedItems(doc, 'q3');
+		expect(items).toHaveLength(1);
+		expect(items[0].tagName).toBe('SECTION');
+	});
+
+	it('falls back to the item class when there is no container', () => {
+		const doc = parse('<div><li class="dsgo-query__item">A</li></div>');
+
+		expect(extractRenderedItems(doc, 'q4')).toHaveLength(1);
+	});
+
+	it('returns nothing for a missing document', () => {
+		expect(extractRenderedItems(null, 'q5')).toEqual([]);
+	});
+});
+
+describe('itemContainerSelector', () => {
+	it('scopes to the role and the query id together', () => {
+		expect(itemContainerSelector('abc')).toBe(
+			'[data-dsgo-query-results-role="container"][data-dsgo-query-id="abc"]'
+		);
+	});
+});
+
+describe('re-init notifications', () => {
+	it('announces a replaced region on the document', () => {
+		const region = document.createElement('div');
+		document.body.appendChild(region);
+
+		const listener = jest.fn();
+		document.addEventListener('dsgo-content-loaded', listener);
+
+		notifyContentUpdated(region, 'query-refresh');
+
+		expect(listener).toHaveBeenCalledTimes(1);
+		expect(listener.mock.calls[0][0].detail).toEqual({
+			source: 'query-refresh',
+			container: region,
+		});
+
+		document.removeEventListener('dsgo-content-loaded', listener);
+		region.remove();
+	});
+
+	it('does not throw without a root', () => {
+		expect(() => notifyContentUpdated(null, 'query-refresh')).not.toThrow();
+	});
+
+	it('announces appended items on the container, and bubbles', () => {
+		const host = document.createElement('div');
+		const container = document.createElement('div');
+		host.appendChild(container);
+		document.body.appendChild(host);
+
+		const listener = jest.fn();
+		host.addEventListener('dsgo-query-items-appended', listener);
+
+		notifyItemsAppended(container, 'q1', 3);
+
+		expect(listener).toHaveBeenCalledTimes(1);
+		expect(listener.mock.calls[0][0].detail).toEqual({
+			queryId: 'q1',
+			added: 3,
+		});
+
+		host.remove();
+	});
+
+	it('announces appended content to block runtimes', () => {
+		const container = document.createElement('div');
+		const listener = jest.fn();
+		document.addEventListener('dsgo-content-loaded', listener);
+
+		notifyItemsAppended(container, 'q1', 1);
+
+		expect(listener).toHaveBeenCalledWith(
+			expect.objectContaining({
+				detail: { source: 'query-append', container },
+			})
+		);
+		document.removeEventListener('dsgo-content-loaded', listener);
+	});
+
+	it('does not throw without a container', () => {
+		expect(() => notifyItemsAppended(null, 'q1', 1)).not.toThrow();
+	});
+});
+
+describe('delegated-fallback de-duplication', () => {
+	afterEach(() => {
+		resetHandledEvents();
+		jest.useRealTimers();
+	});
+
+	it('claims a native event by identity', () => {
+		const button = document.createElement('button');
+		const event = new MouseEvent('click');
+		Object.defineProperty(event, 'target', { value: button });
+
+		expect(isHandledEvent(event)).toBe(false);
+		markHandledEvent(event);
+		expect(isHandledEvent(event)).toBe(true);
+	});
+
+	// The regression this exists for: the Interactivity API hands store
+	// actions a Proxy around the native event, so the object the action marks
+	// is never the object the document-level listener receives. Before the
+	// target-based claim, that made a single Load more click fire two REST
+	// requests and append the same page twice — in a carousel and in a grid.
+	it('claims an event the store only ever saw through a Proxy', () => {
+		const button = document.createElement('button');
+		const native = new MouseEvent('click');
+		Object.defineProperty(native, 'target', { value: button });
+		const wrapped = new Proxy(native, {
+			get(target, prop, receiver) {
+				const value = Reflect.get(target, prop, receiver);
+				return value instanceof Function ? value.bind(target) : value;
+			},
+		});
+
+		expect(wrapped).not.toBe(native);
+		markHandledEvent(wrapped);
+
+		expect(isHandledEvent(native)).toBe(true);
+	});
+
+	it('does not claim an unrelated element event', () => {
+		const claimed = document.createElement('button');
+		const other = document.createElement('button');
+		const first = new MouseEvent('click');
+		Object.defineProperty(first, 'target', { value: claimed });
+		const second = new MouseEvent('click');
+		Object.defineProperty(second, 'target', { value: other });
+
+		markHandledEvent(first);
+
+		expect(isHandledEvent(second)).toBe(false);
+	});
+
+	it('releases the claim on the next task so the next click is not swallowed', () => {
+		jest.useFakeTimers();
+		const button = document.createElement('button');
+		const first = new MouseEvent('click');
+		Object.defineProperty(first, 'target', { value: button });
+
+		markHandledEvent(first);
+
+		// A second click on the same button, after the dispatch that set the
+		// claim has finished — the delegated handler must be free to run it if
+		// the store is no longer alive for that element.
+		jest.advanceTimersByTime(1);
+		const second = new MouseEvent('click');
+		Object.defineProperty(second, 'target', { value: button });
+
+		expect(isHandledEvent(second)).toBe(false);
+	});
+
+	it('ignores non-objects', () => {
+		expect(isHandledEvent(null)).toBe(false);
+		expect(isHandledEvent(undefined)).toBe(false);
+		expect(() => markHandledEvent(null)).not.toThrow();
+	});
+});
+
+describe('readRefreshSource', () => {
+	afterEach(resetBody);
+
+	it('returns the signed source a query region carries', () => {
+		mountHTML(
+			'<div hidden class="dsgo-query__blobs" data-dsgo-blobs-for="q1" data-dsgo-refresh-source="eyJ2IjoxfQ==" data-dsgo-signature="ab12"></div>'
+		);
+
+		expect(
+			readRefreshSource(
+				document.querySelector('[data-dsgo-blobs-for="q1"]')
+			)
+		).toEqual({ source: 'eyJ2IjoxfQ==', signature: 'ab12' });
+	});
+
+	it('returns null when there is no signed source to send', () => {
+		mountHTML(
+			'<div hidden class="dsgo-query__blobs" data-dsgo-blobs-for="q2"></div>'
+		);
+
+		expect(
+			readRefreshSource(
+				document.querySelector('[data-dsgo-blobs-for="q2"]')
+			)
+		).toBeNull();
+		expect(readRefreshSource(null)).toBeNull();
+	});
+});
+
+describe('buildRefreshRequest', () => {
+	const refreshSource = { source: 'eyJ2IjoxfQ==', signature: 'ab12' };
+	const request = {
+		page: 2,
+		params: { q: 'shoes' },
+		currentUrl: 'https://example.test/shop/?q=shoes',
+	};
+
+	afterEach(() => {
+		delete window.wpApiSettings;
+	});
+
+	it('sends the signed source instead of query settings', () => {
+		const { url, init } = buildRefreshRequest(
+			{ queryId: 'q1', restUrl: '/wp-json/designsetgo/v1/query/render' },
+			refreshSource,
+			request
+		);
+
+		expect(url).toBe('/wp-json/designsetgo/v1/query/render');
+		expect(init.method).toBe('POST');
+		expect(init.credentials).toBe('same-origin');
+		expect(JSON.parse(init.body)).toEqual({
+			queryId: 'q1',
+			source: 'eyJ2IjoxfQ==',
+			signature: 'ab12',
+			page: 2,
+			params: { q: 'shoes' },
+			currentUrl: 'https://example.test/shop/?q=shoes',
+			multiQuery: false,
+		});
+	});
+
+	it('tells the server when the page holds other Queries', () => {
+		const { init } = buildRefreshRequest({ queryId: 'q1' }, refreshSource, {
+			...request,
+			multiQuery: true,
+		});
+
+		expect(JSON.parse(init.body).multiQuery).toBe(true);
+	});
+
+	it('sends no X-WP-Nonce for visitors', () => {
+		// A stale nonce on a cached page is rejected outright by core, and the
+		// public route needs none.
+		const { init } = buildRefreshRequest(
+			{ queryId: 'q1', nonce: '' },
+			refreshSource,
+			request
+		);
+
+		expect(init.headers).toEqual({ 'Content-Type': 'application/json' });
+	});
+
+	it('ignores a page-wide wpApiSettings nonce', () => {
+		window.wpApiSettings = { root: '/wp-json/', nonce: 'stale' };
+
+		const { url, init } = buildRefreshRequest(
+			{ queryId: 'q1' },
+			refreshSource,
+			request
+		);
+
+		expect(init.headers).not.toHaveProperty('X-WP-Nonce');
+		expect(url).toBe('/wp-json/designsetgo/v1/query/render');
+	});
+
+	it('sends the X-WP-Nonce a logged-in page carries', () => {
+		const { init } = buildRefreshRequest(
+			{ queryId: 'q1', nonce: 'abc123' },
+			refreshSource,
+			request
+		);
+
+		expect(init.headers['X-WP-Nonce']).toBe('abc123');
 	});
 });

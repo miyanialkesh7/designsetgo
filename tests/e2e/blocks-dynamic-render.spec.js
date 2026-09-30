@@ -50,7 +50,7 @@ const LEGACY_PILL = `<!-- wp:designsetgo/pill {"content":"Test"} -->
 <div class="wp-block-designsetgo-pill aligncenter dsgo-pill has-small-font-size"><span class="dsgo-pill__content">Test</span></div>
 <!-- /wp:designsetgo/pill -->`;
 
-// Authentic pre-conversion markup from the site-designer contact patterns
+// Authentic pre-conversion markup from the generator's contact patterns
 // (block-patterns/patterns/contact). This is the exact shape that used to throw
 // "Block validation: Expected text ..., saw ...": the block comment carries no
 // `placeholder` attribute (so save() expected the English default
@@ -352,7 +352,9 @@ test.describe('Pill block — dynamic render', () => {
 
 		// The pill renders its text; the wrapper carries neither baked class.
 		await expect(
-			page.locator('.wp-block-designsetgo-pill .dsgo-pill__content').first()
+			page
+				.locator('.wp-block-designsetgo-pill .dsgo-pill__content')
+				.first()
 		).toHaveText('New Feature', { timeout: 10000 });
 		expect(
 			await page
@@ -390,7 +392,7 @@ test.describe('Pill block — dynamic render', () => {
 // Form fields — dynamic render + migration
 //
 // The headline fix: form fields are server-rendered, so authored / translated /
-// site-designer-substituted label + placeholder + option text is no longer
+// generator-substituted label + placeholder + option text is no longer
 // baked into stored HTML and can never trip block validation.
 // ---------------------------------------------------------------------------
 test.describe('Form fields — dynamic render', () => {
@@ -493,25 +495,42 @@ test.describe('Map block — dynamic render', () => {
 		await saveScreenshot(page, artifact, 'frontend');
 	});
 
-	test('authentic contact-pattern map markup (marker colour + border) migrates silently', async ({
-		page,
-	}) => {
-		await createNewPost(page, 'page');
-		await setPostTitle(page, 'Map Pattern Migration');
-		await insertRawMarkup(page, LEGACY_MAP_PATTERN);
-
-		expect(await getInvalidBlockNames(page)).not.toContain(
-			'designsetgo/map'
-		);
-
-		// Belt and braces: the raw parse pipeline agrees.
-		const { invalid, names } = await parseValidity(
+	for (const editorLocale of ['en_US', 'de_DE']) {
+		test(`authentic contact-pattern map markup (marker colour + border) migrates silently (${editorLocale})`, async ({
 			page,
-			LEGACY_MAP_PATTERN
-		);
-		expect(names).toContain('designsetgo/map');
-		expect(invalid).toEqual([]);
-	});
+		}) => {
+			await createNewPost(page, 'page');
+			// Explicitly exercise a changed editor locale even though suite setup
+			// uses English. Historical English labels must still migrate silently.
+			if (editorLocale === 'de_DE') {
+				await page.evaluate(() => {
+					wp.i18n.setLocaleData(
+						{
+							'': { lang: 'de_DE' },
+							'Map showing %s': ['Karte von %s'],
+							'Interactive map': ['Interaktive Karte'],
+						},
+						'designsetgo'
+					);
+				});
+			}
+
+			await setPostTitle(page, 'Map Pattern Migration');
+			await insertRawMarkup(page, LEGACY_MAP_PATTERN);
+
+			expect(await getInvalidBlockNames(page)).not.toContain(
+				'designsetgo/map'
+			);
+
+			// Belt and braces: the raw parse pipeline agrees.
+			const { invalid, names } = await parseValidity(
+				page,
+				LEGACY_MAP_PATTERN
+			);
+			expect(names).toContain('designsetgo/map');
+			expect(invalid).toEqual([]);
+		});
+	}
 });
 
 // ---------------------------------------------------------------------------

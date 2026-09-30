@@ -14,7 +14,6 @@
 namespace DesignSetGo\Abilities\Inserters;
 
 use DesignSetGo\Abilities\Abstract_Ability;
-use DesignSetGo\Abilities\Block_Configurator;
 use DesignSetGo\Abilities\Block_Inserter;
 use WP_Error;
 
@@ -52,7 +51,10 @@ class Add_Block extends Abstract_Ability {
 			'show_in_rest'        => true,
 			'keywords'            => array( 'insert', 'create', 'new' ),
 			'annotations'         => array(
-				'idempotent' => false,
+				'readonly'    => false,
+				'destructive' => false,
+				// Each call appends another block, so repeating it is not a no-op.
+				'idempotent'  => false,
 			),
 		);
 	}
@@ -79,27 +81,9 @@ class Add_Block extends Abstract_Ability {
 					'description' => __( 'Attributes for the new block', 'designsetgo' ),
 					'default'     => array(),
 				),
-				'inner_blocks' => array(
-					'type'        => 'array',
-					'description' => __( 'Inner blocks for the new block (each with name, attributes, and optional innerBlocks)', 'designsetgo' ),
-					'items'       => array(
-						'type'       => 'object',
-						'properties' => array(
-							'name'        => array(
-								'type'        => 'string',
-								'description' => __( 'Block name', 'designsetgo' ),
-							),
-							'attributes'  => array(
-								'type'        => 'object',
-								'description' => __( 'Block attributes', 'designsetgo' ),
-							),
-							'innerBlocks' => array(
-								'type'        => 'array',
-								'description' => __( 'Nested inner blocks', 'designsetgo' ),
-							),
-						),
-					),
-					'default'     => array(),
+				'inner_blocks' => array_merge(
+					Block_Inserter::get_inner_blocks_schema(),
+					array( 'default' => array() )
 				),
 				'position'     => array(
 					'type'        => 'integer',
@@ -137,14 +121,14 @@ class Add_Block extends Abstract_Ability {
 		// Validate required parameters.
 		if ( ! $post_id ) {
 			return $this->error(
-				'missing_post_id',
+				'designsetgo_missing_post_id',
 				__( 'Post ID is required.', 'designsetgo' )
 			);
 		}
 
 		$post = get_post( $post_id );
 		if ( ! $post ) {
-			return $this->error( 'invalid_post', __( 'Post not found.', 'designsetgo' ) );
+			return $this->error( 'designsetgo_invalid_post', __( 'Post not found.', 'designsetgo' ) );
 		}
 
 		if ( ! current_user_can( 'edit_post', $post_id ) ) {
@@ -153,67 +137,36 @@ class Add_Block extends Abstract_Ability {
 
 		if ( empty( $block_name ) ) {
 			return $this->error(
-				'missing_block_name',
+				'designsetgo_missing_block_name',
 				__( 'block_name is required.', 'designsetgo' )
 			);
 		}
 
 		// Validate block name format.
 		$block_name = sanitize_text_field( $block_name );
-		if ( ! preg_match( '/^[a-z][a-z0-9-]*\/[a-z][a-z0-9-]*$/', $block_name ) ) {
+		if ( ! preg_match( Block_Inserter::BLOCK_NAME_PATTERN, $block_name ) ) {
 			return $this->error(
-				'invalid_input',
+				'designsetgo_invalid_input',
 				__( 'block_name must be in "namespace/block-name" format (lowercase alphanumeric and hyphens).', 'designsetgo' )
 			);
 		}
 
-		// Sanitize attributes.
-		if ( ! empty( $attributes ) ) {
-			$attributes = Block_Configurator::sanitize_attributes( $attributes );
-		}
-
-		// Sanitize inner blocks.
-		if ( ! empty( $inner_blocks ) ) {
-			$inner_blocks = $this->sanitize_inner_blocks( $inner_blocks );
+		$definition = Block_Inserter::prepare_block_definition(
+			$block_name,
+			is_array( $attributes ) ? $attributes : array(),
+			is_array( $inner_blocks ) ? $inner_blocks : array()
+		);
+		if ( isset( $definition['success'] ) ) {
+			return $definition;
 		}
 
 		// Insert the block at the top level.
 		return Block_Inserter::insert_block(
 			$post_id,
 			$block_name,
-			$attributes,
-			$inner_blocks,
+			$definition['attributes'],
+			$definition['inner_blocks'],
 			$position
 		);
-	}
-
-	/**
-	 * Recursively sanitize inner blocks and their attributes.
-	 *
-	 * @param array<int, array<string, mixed>> $inner_blocks Inner blocks to sanitize.
-	 * @return array<int, array<string, mixed>> Sanitized inner blocks.
-	 */
-	private function sanitize_inner_blocks( array $inner_blocks ): array {
-		$sanitized = array();
-
-		foreach ( $inner_blocks as $block ) {
-			$clean_block = array();
-
-			if ( isset( $block['name'] ) ) {
-				$clean_block['name'] = sanitize_text_field( $block['name'] );
-			}
-
-			if ( isset( $block['attributes'] ) && is_array( $block['attributes'] ) ) {
-				$clean_block['attributes'] = Block_Configurator::sanitize_attributes( $block['attributes'] );
-			}
-
-			if ( isset( $block['innerBlocks'] ) && is_array( $block['innerBlocks'] ) ) {
-				$clean_block['innerBlocks'] = $this->sanitize_inner_blocks( $block['innerBlocks'] );
-			}
-
-			$sanitized[] = $clean_block;
-		}
-
-		return $sanitized;
 	}
 }

@@ -443,6 +443,52 @@ describe('DSGSlider - Frontend', () => {
 			expect(prevBtn.getAttribute('type')).toBe('button');
 			expect(nextBtn.getAttribute('type')).toBe('button');
 		});
+
+		// The arrows were the characters ‹ and › — single-angle quotation
+		// marks, whose weight and optical centring come from whatever font the
+		// theme loads, so the same slider looked different on every site.
+		test('draws the chevron as an SVG path, not a text glyph', () => {
+			const slider = createSliderFixture({
+				dataAttributes: { showArrows: 'true' },
+			});
+			requireAndInit();
+
+			['prev', 'next'].forEach((direction) => {
+				const button = slider.querySelector(
+					`.dsgo-slider__arrow--${direction}`
+				);
+				const svg = button.querySelector('svg');
+
+				expect(svg).not.toBeNull();
+				expect(svg.querySelector('path')).not.toBeNull();
+				expect(button.textContent.trim()).toBe('');
+			});
+		});
+
+		test('hides the chevron from assistive tech, which reads the button', () => {
+			const slider = createSliderFixture({
+				dataAttributes: { showArrows: 'true' },
+			});
+			requireAndInit();
+
+			const svg = slider.querySelector('.dsgo-slider__arrow svg');
+			expect(svg.getAttribute('aria-hidden')).toBe('true');
+			expect(svg.getAttribute('focusable')).toBe('false');
+		});
+
+		test('points the two chevrons in opposite directions', () => {
+			const slider = createSliderFixture({
+				dataAttributes: { showArrows: 'true' },
+			});
+			requireAndInit();
+
+			const d = (direction) =>
+				slider
+					.querySelector(`.dsgo-slider__arrow--${direction} path`)
+					.getAttribute('d');
+
+			expect(d('prev')).not.toBe(d('next'));
+		});
 	});
 
 	// ------------------------------------------------------------------
@@ -459,12 +505,20 @@ describe('DSGSlider - Frontend', () => {
 			const dots = slider.querySelectorAll('.dsgo-slider__dot');
 			expect(dots.length).toBe(5);
 
+			// Dots are destinations, not tabs: there are no tabpanels for
+			// them to control, so they are plain buttons in a labelled group
+			// with aria-current marking the live one.
+			expect(
+				slider.querySelector('.dsgo-slider__dots').getAttribute('role')
+			).toBe('group');
 			dots.forEach((dot, i) => {
-				expect(dot.getAttribute('role')).toBe('tab');
+				expect(dot.getAttribute('role')).toBeNull();
 				expect(dot.getAttribute('aria-label')).toBe(
 					`Go to slide ${i + 1}`
 				);
 			});
+			expect(dots[0].getAttribute('aria-current')).toBe('true');
+			expect(dots[1].getAttribute('aria-current')).toBeNull();
 		});
 
 		test('creates dots only for real slides when loop + slide (clones present)', () => {
@@ -813,8 +867,10 @@ describe('DSGSlider - Frontend', () => {
 				return origDocRemove.apply(this, args);
 			};
 
-			// Trigger beforeunload to invoke the destroy path
-			window.dispatchEvent(new Event('beforeunload'));
+			// Trigger pagehide to invoke the destroy path. beforeunload would
+			// make the page ineligible for the back/forward cache, which is
+			// why the listener moved.
+			window.dispatchEvent(new Event('pagehide'));
 
 			const resizeCalls = winRemoveSpy.mock.calls.filter(
 				([event]) => event === 'resize'

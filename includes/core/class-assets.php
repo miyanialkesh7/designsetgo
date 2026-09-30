@@ -33,6 +33,13 @@ class Assets {
 	private $dashicons_enqueued = false;
 
 	/**
+	 * Whether the interaction layers runtime has been enqueued for this request.
+	 *
+	 * @var bool
+	 */
+	private $interactions_enqueued = false;
+
+	/**
 	 * Constructor.
 	 */
 	public function __construct() {
@@ -50,6 +57,32 @@ class Assets {
 		add_filter( 'style_loader_tag', array( $this, 'optimize_css_loading' ), 10, 4 );
 		add_action( 'wp_head', array( $this, 'inline_critical_css' ), 1 );
 		add_action( 'wp_enqueue_scripts', array( $this, 'dequeue_inlined_css' ), 20 );
+
+		add_action( 'wp_head', array( $this, 'print_noscript_fallbacks' ) );
+	}
+
+	/**
+	 * Print no-JavaScript fallbacks for blocks whose markup JS completes.
+	 *
+	 * Tabs save every panel `hidden` with an empty tablist that view.js fills,
+	 * and Table of Contents saves an empty list for view.js to populate, so
+	 * without JavaScript Tabs showed nothing and TOC showed a bare title. This
+	 * reveals every panel (labelled with its tab title) and hides the empty
+	 * nav and TOC. Inside <noscript> it is inert for everyone else, so it is
+	 * printed unconditionally: block detection can't see template content,
+	 * and fixing this in save() would mean new deprecations for both blocks.
+	 */
+	public function print_noscript_fallbacks() {
+		if ( is_admin() ) {
+			return;
+		}
+
+		// !important: themes commonly force [hidden] to display:none !important.
+		echo '<noscript><style id="designsetgo-noscript">'
+			. '.dsgo-tabs__nav,.dsgo-table-of-contents{display:none!important}'
+			. '.dsgo-tabs .dsgo-tab[hidden]{display:block!important}'
+			. '.dsgo-tabs .dsgo-tab[aria-label]::before{content:attr(aria-label);display:block;font-weight:600;margin-bottom:.5em}'
+			. '</style></noscript>' . "\n";
 	}
 
 	/**
@@ -107,7 +140,7 @@ class Assets {
 	/**
 	 * Localize DesignSetGo settings for the block extension bundle.
 	 *
-	 * Exposes the user's excluded-blocks list and extension allowlist to the
+	 * Exposes the user's excluded-blocks list and disabled-extensions list to the
 	 * editor iframe as `window.dsgoSettings`, consumed by shouldExtendBlock()
 	 * and the per-extension gating (e.g. dynamic-tags).
 	 *
@@ -117,14 +150,14 @@ class Assets {
 	 * canvas via _wp_get_iframed_editor_assets(), where the extensions actually
 	 * execute. Localizing on `enqueue_block_editor_assets` would attach to the
 	 * outer editor frame only and never reach the iframe, silently disabling
-	 * both the exclusion list and the extension allowlist.
+	 * both the exclusion list and the disabled-extensions list.
 	 */
 	private function localize_extension_settings() {
 		$settings = \DesignSetGo\Admin\Settings::get_settings();
 		$anim     = \DesignSetGo\Animation_Defaults::get_effective();
 
-		$excluded_blocks    = isset( $settings['excluded_blocks'] ) ? (array) $settings['excluded_blocks'] : array();
-		$enabled_extensions = isset( $settings['enabled_extensions'] ) ? (array) $settings['enabled_extensions'] : array();
+		$excluded_blocks     = isset( $settings['excluded_blocks'] ) ? (array) $settings['excluded_blocks'] : array();
+		$disabled_extensions = isset( $settings['disabled_extensions'] ) ? (array) $settings['disabled_extensions'] : array();
 
 		wp_localize_script(
 			'designsetgo-extensions',
@@ -134,9 +167,11 @@ class Assets {
 				'defaultIconButtonHover'   => isset( $settings['animations']['default_icon_button_hover'] )
 					? sanitize_key( $settings['animations']['default_icon_button_hover'] )
 					: 'fill-diagonal',
-				// Empty list = all extensions enabled (matches the
-				// PHP convention in Block_Manager::should_load_extension).
-				'enabledExtensions'        => array_values( array_map( 'sanitize_key', $enabled_extensions ) ),
+				// Extensions the site switched off (Block_Manager::should_load_extension).
+				'disabledExtensions'       => array_values( array_map( 'sanitize_key', $disabled_extensions ) ),
+				// Custom CSS is stripped on save without edit_css (Custom_CSS_Kses),
+				// so the panel goes read-only instead of accepting CSS it will drop.
+				'canEditCustomCSS'         => current_user_can( 'edit_css' ),
 				'blockAnimations'          => self::block_animations_for_editor( $anim['map'] ),
 				'blockAnimationsEnabled'   => (bool) $anim['enabled'],
 				// The block-animations extension's own exclude list, so
@@ -310,6 +345,41 @@ class Assets {
 			$frontend_asset['version'],
 			true
 		);
+
+		// Screen-reader strings for the extension bundle. It loads on every
+		// page with a DSGo block, so it takes these few strings from PHP
+		// rather than pulling wp-i18n onto the front end.
+		wp_localize_script(
+			'designsetgo-frontend',
+			'dsgoFrontendL10n',
+			array(
+				'pauseVideo' => __( 'Pause background video', 'designsetgo' ),
+				'playVideo'  => __( 'Play background video', 'designsetgo' ),
+			)
+		);
+
+		// Interaction layers runtime. Registered always, enqueued only when a
+		// rendered block actually carries data-dsgo-interactions.
+		//
+		// The generated asset file is the source of truth for dependencies:
+		// hardcoding array() silently breaks the runtime the moment the bundle
+		// picks up a @wordpress/* import, because webpack externalises those
+		// to globals that were never enqueued.
+		$interactions_asset_path = DESIGNSETGO_PATH . 'build/extensions/interactions.asset.php';
+
+		if ( file_exists( $interactions_asset_path ) && is_readable( $interactions_asset_path ) ) {
+			$interactions_asset = include $interactions_asset_path; // phpcs:ignore WordPressVIPMinimum.Files.IncludingFile.UsingVariable -- build artifact; path resolved from plugin directory
+
+			if ( is_array( $interactions_asset ) && isset( $interactions_asset['dependencies'], $interactions_asset['version'] ) ) {
+				wp_register_script(
+					'designsetgo-interactions',
+					DESIGNSETGO_URL . 'build/extensions/interactions.js',
+					$interactions_asset['dependencies'],
+					$interactions_asset['version'],
+					true
+				);
+			}
+		}
 	}
 
 	/**
@@ -341,6 +411,16 @@ class Assets {
 				wp_enqueue_script( 'designsetgo-frontend' );
 				$this->frontend_enqueued = true;
 			}
+		}
+
+		// Interaction layers: only ship the runtime when a block declares one.
+		if (
+			! $this->interactions_enqueued
+			&& ! empty( $block_content )
+			&& strpos( $block_content, 'data-dsgo-interactions' ) !== false
+		) {
+			wp_enqueue_script( 'designsetgo-interactions' );
+			$this->interactions_enqueued = true;
 		}
 
 		// Enqueue Dashicons only for tabs/accordion blocks (saves 40KB otherwise).
@@ -454,19 +534,17 @@ class Assets {
 
 		// Critical blocks (most likely above-the-fold).
 		// These are small enough to inline without significantly bloating HTML.
-		$critical_blocks = array(
-			'grid',      // 7K - Common layout block.
-			'row',       // 4.6K - Common layout block.
-			'icon',      // 3.6K - Common decorative element.
-			'pill',      // 3.1K - Common UI element.
-		);
+		$critical_blocks = $this->get_present_critical_blocks();
 
-		$critical_css = '';
+		$critical_css     = '';
+		$critical_handles = array();
 
 		foreach ( $critical_blocks as $block ) {
 			$css_file = DESIGNSETGO_PATH . "build/blocks/{$block}/style-index.css";
 
 			if ( file_exists( $css_file ) && is_readable( $css_file ) ) {
+				$critical_handles[] = "designsetgo-{$block}-style";
+
 				// phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents, WordPressVIPMinimum.Performance.FetchingRemoteData.FileGetContentsUnknown -- Reading own plugin build asset; path validated with file_exists/is_readable above.
 				$css = file_get_contents( $css_file );
 
@@ -481,8 +559,10 @@ class Assets {
 
 		if ( ! empty( $critical_css ) ) {
 			// Output raw CSS (safe - comes from our build files, not user input).
+			// data-dsgo-handles tells the soft-navigation asset loader these
+			// block stylesheets are already on the page.
 			// phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
-			echo '<style id="designsetgo-critical-css">' . $critical_css . '</style>' . "\n";
+			echo '<style id="designsetgo-critical-css" data-dsgo-handles="' . esc_attr( implode( ' ', $critical_handles ) ) . '">' . $critical_css . '</style>' . "\n";
 		}
 	}
 
@@ -502,7 +582,7 @@ class Assets {
 		}
 
 		// Critical blocks whose CSS is inlined (must match inline_critical_css).
-		$critical_blocks = array( 'grid', 'row', 'icon', 'pill' );
+		$critical_blocks = $this->get_present_critical_blocks();
 
 		foreach ( $critical_blocks as $block ) {
 			// Dequeue the block's style-index.css that WordPress automatically enqueues.
@@ -510,6 +590,28 @@ class Assets {
 			wp_dequeue_style( "designsetgo-{$block}-style" );
 			wp_deregister_style( "designsetgo-{$block}-style" );
 		}
+	}
+
+	/**
+	 * Return critical block styles that are actually present in this request.
+	 *
+	 * @return string[] Block slugs.
+	 */
+	private function get_present_critical_blocks() {
+		$post = get_post();
+		if ( ! $post ) {
+			return array();
+		}
+
+		$critical_blocks = array( 'grid', 'row', 'icon', 'pill' );
+		return array_values(
+			array_filter(
+				$critical_blocks,
+				static function ( $block ) use ( $post ) {
+					return has_block( 'designsetgo/' . $block, $post );
+				}
+			)
+		);
 	}
 
 	/**

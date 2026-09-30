@@ -50,6 +50,20 @@ if ( ! function_exists( 'designsetgo_render_query_pagination' ) ) {
 			? $attributes['paginationKind']
 			: ( isset( $attributes['mode'] ) ? $attributes['mode'] : 'numbered' );
 
+		// Carousel presentation wins over infinite scroll. Infinite scroll needs
+		// a sentinel that the reader reaches by scrolling past the items; inside
+		// a slider or scroll-slides host the items sit in a fixed-height
+		// viewport, so the sentinel either intersects on first paint (loading
+		// every page at once) or is never reached. Degrade to the Load more
+		// button instead of dropping the control — the reader keeps access to
+		// the rest of the query, and the editor says so up front so the author
+		// is not surprised by the swap. See designsetgo_query_host_supports_infinite_scroll().
+		$degraded_from_infinite = false;
+		if ( 'infinite' === $pagination_kind && ! designsetgo_query_host_supports_infinite_scroll( designsetgo_query_get_item_host( $query_id ) ) ) {
+			$pagination_kind        = 'loadmore';
+			$degraded_from_infinite = true;
+		}
+
 		// Horizontal alignment of the pagination control. Drives the SCSS
 		// `is-align-{left|center|right}` modifier so the numbered flex list / load-more
 		// button / infinite sentinel all honour the setting with a single class.
@@ -115,9 +129,15 @@ if ( ! function_exists( 'designsetgo_render_query_pagination' ) ) {
 
 		$pagination_mode = $pagination_kind; // phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited
 		$show_prev_next  = ! isset( $attributes['showPrevNext'] ) || (bool) $attributes['showPrevNext'];
+		// A block degraded from infinite scroll never had a labelLoadMore to
+		// set — its author-facing label is buttonLabelWhenPaused, so fall back
+		// to that and the button reads the way the author configured it.
+		$fallback_label  = $degraded_from_infinite && ! empty( $attributes['buttonLabelWhenPaused'] )
+			? (string) $attributes['buttonLabelWhenPaused']
+			: __( 'Load more', 'designsetgo' );
 		$label_load_more = ! empty( $attributes['labelLoadMore'] )
 			? (string) $attributes['labelLoadMore']
-			: __( 'Load more', 'designsetgo' );
+			: $fallback_label;
 		$label_loading   = ! empty( $attributes['labelLoading'] )
 			? (string) $attributes['labelLoading']
 			: __( 'Loading…', 'designsetgo' );
@@ -157,21 +177,26 @@ if ( ! function_exists( 'designsetgo_render_query_pagination' ) ) {
 			return;
 		}
 
-		// Numbered pagination.
-		$current = max( 1, (int) get_query_var( 'paged' ) );
-		if ( 1 === $current ) {
-			// Singular-post paginator uses 'page' not 'paged'.
-			$current = max( 1, (int) get_query_var( 'page' ) );
+		// Numbered pagination. The page this Query actually rendered, so a
+		// REST refresh (always page 1) and first paint agree.
+		$current = isset( $state['page'] ) ? max( 1, (int) $state['page'] ) : designsetgo_query_current_page( $query_id );
+
+		$paginate_args = array(
+			'total'     => (int) $state['totalPages'],
+			'current'   => $current,
+			'type'      => 'array',
+			'prev_next' => $show_prev_next,
+		);
+		// With several Queries on the page, WordPress's shared `paged` would
+		// page all of them; each pages by its own `qpage__{queryId}` instead.
+		$page_param = designsetgo_query_page_param_name( $query_id );
+		if ( 'paged' !== $page_param ) {
+			// paginate_links() escapes each link it builds from this base.
+			$paginate_args['base']   = add_query_arg( $page_param, '%#%' );
+			$paginate_args['format'] = '';
 		}
 
-		$links = paginate_links(
-			array(
-				'total'     => (int) $state['totalPages'],
-				'current'   => $current,
-				'type'      => 'array',
-				'prev_next' => $show_prev_next,
-			)
-		);
+		$links = paginate_links( $paginate_args );
 
 		if ( empty( $links ) || ! is_array( $links ) ) {
 			return;

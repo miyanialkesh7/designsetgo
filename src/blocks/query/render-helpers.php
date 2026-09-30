@@ -20,12 +20,22 @@
  *                                              render state (pages, items, page).
  *                                              Used by pagination + no-results
  *                                              siblings (Tasks 13, 15).
+ *  - designsetgo_query_set_item_host() / designsetgo_query_get_item_host()
+ *                                              In-memory per-request registry
+ *                                              of which layout block presented
+ *                                              each Query ID's results, paired
+ *                                              with
+ *                                              designsetgo_query_host_supports_infinite_scroll()
+ *                                              so the pagination sibling can
+ *                                              adapt to a carousel host.
  *
  * @package DesignSetGo
  * @since 2.1.0
  */
 
 defined( 'ABSPATH' ) || exit;
+
+require_once __DIR__ . '/param-scoping.php';
 
 if ( ! function_exists( 'designsetgo_safe_css_value' ) ) :
 
@@ -41,9 +51,11 @@ if ( ! function_exists( 'designsetgo_safe_css_value' ) ) :
 	 *
 	 * The sanitizer strips characters that could close the current declaration
 	 * (`;`, `{`, `}`), escape sequences (`\`), control/newline characters, and
-	 * rejects CSS expression/javascript: patterns entirely. Legitimate CSS
-	 * values — `var(...)`, `calc(...)`, colors, lengths, aspect ratios — pass
-	 * through unchanged.
+	 * rejects values that load a resource or run script — `url(`, `image-set(`
+	 * (which takes bare strings as URLs), `expression(`, `javascript:` —
+	 * entirely. None of this helper's callers take an image, so a URL here can
+	 * only be a tracking beacon. Legitimate CSS values — `var(...)`,
+	 * `calc(...)`, colors, lengths, aspect ratios — pass through unchanged.
 	 *
 	 * @param mixed $value Raw attribute value.
 	 * @return string Safe-to-concatenate CSS value (empty string if rejected).
@@ -56,13 +68,15 @@ if ( ! function_exists( 'designsetgo_safe_css_value' ) ) :
 		if ( '' === $value ) {
 			return '';
 		}
-		$lower = strtolower( $value );
-		if ( false !== strpos( $lower, 'expression(' ) || false !== strpos( $lower, 'javascript:' ) ) {
-			return '';
-		}
 		// Strip chars that could break out of a `--prop: VALUE` declaration
 		// context: semicolon / braces / backslash (escape) / control + newline.
-		return preg_replace( '/[;{}\\\\\r\n\x00-\x1F]/', '', $value );
+		// Strip first, then check: `u\rl(` only reads as `url(` once the
+		// backslash is gone.
+		$value = preg_replace( '/[;{}\\\\\r\n\x00-\x1F]/', '', $value );
+		if ( preg_match( '/url\(|image-set\(|expression\(|javascript:/i', $value ) ) {
+			return '';
+		}
+		return $value;
 	}
 
 endif;
@@ -104,6 +118,85 @@ if ( ! function_exists( 'designsetgo_query_item_host_block_names' ) ) :
 			)
 		);
 		return array_values( array_filter( array_map( 'strval', (array) $hosts ) ) );
+	}
+
+endif;
+
+if ( ! function_exists( 'designsetgo_query_set_item_host' ) ) :
+
+	/**
+	 * Record which item host block rendered a given Query ID this request.
+	 *
+	 * Sibling blocks render after the host, so they can read this to adapt
+	 * their own output to the presentation the author chose — the pagination
+	 * block uses it to decide whether infinite scroll is viable.
+	 *
+	 * Not a persistent cache — lives only for the current request, alongside
+	 * designsetgo_query_set_last_state().
+	 *
+	 * @param string $query_id  Unique query identifier.
+	 * @param string $host_name Block name of the resolved item host.
+	 */
+	function designsetgo_query_set_item_host( $query_id, $host_name ) {
+		if ( ! isset( $GLOBALS['designsetgo_query_item_hosts'] ) || ! is_array( $GLOBALS['designsetgo_query_item_hosts'] ) ) {
+			$GLOBALS['designsetgo_query_item_hosts'] = array();
+		}
+		$GLOBALS['designsetgo_query_item_hosts'][ (string) $query_id ] = (string) $host_name;
+	}
+
+	/**
+	 * Retrieve the item host block name recorded for a Query ID.
+	 *
+	 * @param string $query_id Unique query identifier.
+	 * @return string Block name, or '' when the host has not rendered yet.
+	 */
+	function designsetgo_query_get_item_host( $query_id ) {
+		$hosts = isset( $GLOBALS['designsetgo_query_item_hosts'] ) ? (array) $GLOBALS['designsetgo_query_item_hosts'] : array();
+		return isset( $hosts[ (string) $query_id ] ) ? (string) $hosts[ (string) $query_id ] : '';
+	}
+
+endif;
+
+if ( ! function_exists( 'designsetgo_query_host_supports_infinite_scroll' ) ) :
+
+	/**
+	 * Whether an item host can carry infinite-scroll pagination.
+	 *
+	 * Infinite scroll hangs on a sentinel element placed after the items: as
+	 * the reader scrolls down the document and the sentinel enters the
+	 * viewport, the next page loads. That signal only exists when the items
+	 * grow the page vertically.
+	 *
+	 * Carousel-shaped hosts (slider, scroll-slides) lay their items out inside
+	 * a fixed-height viewport, so the sentinel's position no longer tracks how
+	 * far the reader has got through the results. It sits just below the
+	 * carousel, where it either intersects on first paint — firing page after
+	 * page until the query is exhausted — or never intersects at all. Neither
+	 * is pagination, so the presentation wins and the pagination block falls
+	 * back to a Load more button (see query-pagination/render.php).
+	 *
+	 * @param string $host_name Item host block name.
+	 * @return bool True when the host grows vertically with its items.
+	 */
+	function designsetgo_query_host_supports_infinite_scroll( $host_name ) {
+		$host_name = (string) $host_name;
+
+		// An empty host name means no host block rendered (legacy trees where
+		// the template blocks are direct children of the query). Those emit a
+		// vertical grid, so infinite scroll is fine.
+		$supported = ( '' === $host_name || 'designsetgo/query-results' === $host_name );
+
+		/**
+		 * Filter whether an item host supports infinite-scroll pagination.
+		 *
+		 * Third-party hosts registered via `designsetgo_query_item_host_block_names`
+		 * default to unsupported (they are non-grid by definition); return true
+		 * here if the host does grow the page vertically as items are appended.
+		 *
+		 * @param bool   $supported Whether infinite scroll is viable.
+		 * @param string $host_name Item host block name.
+		 */
+		return (bool) apply_filters( 'designsetgo_query_host_supports_infinite_scroll', $supported, $host_name );
 	}
 
 endif;
@@ -202,7 +295,7 @@ if ( ! function_exists( 'designsetgo_query_render' ) ) :
 			'itemTagName'          => 'li',
 			'emitSchema'           => true,
 			'relationshipField'    => '',
-			'relationshipFallback' => 'empty', // empty | all | parent
+			'relationshipFallback' => 'empty', // empty, all, or parent.
 			'groupBy'              => null,
 		);
 		return wp_parse_args( $attributes, $defaults );
@@ -218,7 +311,7 @@ if ( ! function_exists( 'designsetgo_query_render' ) ) :
 	 * Posts with no matching term land in the '__none__' / Uncategorized bucket.
 	 *
 	 * @param int[] $post_ids   Ordered list of post IDs to partition.
-	 * @param array $group_spec { field: string, key: string }
+	 * @param array $group_spec { field: string, key: string }.
 	 * @return array[] Array of groups: each { label: string, value: string, ids: int[] }
 	 */
 	function designsetgo_query_partition_items( array $post_ids, array $group_spec ) {
@@ -233,6 +326,15 @@ if ( ! function_exists( 'designsetgo_query_render' ) ) :
 		}
 		$field = (string) $group_spec['field'];
 		$key   = (string) $group_spec['key'];
+		if ( 'meta' === $field && is_protected_meta( $key, 'post' ) ) {
+			return array(
+				array(
+					'label' => __( 'Uncategorized', 'designsetgo' ),
+					'value' => '__none__',
+					'ids'   => array_map( 'absint', $post_ids ),
+				),
+			);
+		}
 
 		$groups = array();
 		foreach ( $post_ids as $pid ) {
@@ -398,7 +500,7 @@ if ( ! function_exists( 'designsetgo_query_render' ) ) :
 		// Ensure BlockVisibility is available when this file is required directly
 		// (e.g. in integration tests) before the plugin bootstrap has run.
 		if ( ! class_exists( '\\DesignSetGo\\BlockVisibility' ) ) {
-			require_once DESIGNSETGO_PATH . 'includes/class-block-visibility.php';
+			require_once DESIGNSETGO_PATH . 'includes/features/class-block-visibility.php';
 		}
 
 		$skip_wrap = ( 'none' === $item_tag );
@@ -450,33 +552,65 @@ if ( ! function_exists( 'designsetgo_query_render' ) ) :
 	}
 
 	/**
-	 * Whitelisted URL params that influence query/filter output. Limited to
-	 * `q`, `sort`, plus any `filter_<taxonomy>` key (Task 14). Extensible via
-	 * the `designsetgo_query_url_params` filter.
+	 * Sanitize a single raw $_GET value the way
+	 * designsetgo_query_extract_params_from_request() always has: array
+	 * values map sanitize_text_field() over each entry, scalars coerce to
+	 * string first.
 	 *
+	 * @param mixed $value Raw, unslashed-pending value from $_GET.
+	 * @return string|string[]
+	 */
+	function designsetgo_query_sanitize_param_value( $value ) {
+		if ( is_array( $value ) ) {
+			return array_map( 'sanitize_text_field', wp_unslash( $value ) );
+		}
+		return sanitize_text_field( wp_unslash( (string) $value ) );
+	}
+
+	/**
+	 * Whitelisted URL params that influence query/filter output: `q`, `sort`,
+	 * any `filter_<taxonomy>` / `query_type_<attr>` key, and WooCommerce's
+	 * filter-block params. Extensible via the `designsetgo_query_url_params`
+	 * filter.
+	 *
+	 * Keys are resolved per Query by designsetgo_query_owned_request_params()
+	 * (param-scoping.php): `{key}__{queryId}` wins over a bare `{key}`, a key
+	 * scoped for another Query is never read, and a bare key still reaches
+	 * every Query (menu links, bookmarks, WooCommerce's filter blocks, which
+	 * can't know a queryId).
+	 *
+	 * @param string $query_id Sanitized queryId this extraction is for. Empty
+	 *                         reads bare keys only.
 	 * @return array
 	 */
-	function designsetgo_query_extract_params_from_request() {
-		$allowed = apply_filters( 'designsetgo_query_url_params', array( 'q', 'sort' ) );
+	function designsetgo_query_extract_params_from_request( $query_id = '' ) {
+		// `filter_*` is accepted wildcard-style below. The rest are WooCommerce's
+		// own filter-block query vars, read from its source: min_price/max_price
+		// (ProductFilterPrice), rating_filter (RatingFilter), and query_type_<attr>
+		// which pairs with filter_<attr> to switch IN vs AND.
+		$allowed = apply_filters(
+			'designsetgo_query_url_params',
+			array( 'q', 'sort', 'min_price', 'max_price', 'rating_filter' )
+		);
 		$params  = array();
 
 		if ( empty( $_GET ) ) { // phpcs:ignore WordPress.Security.NonceVerification.Recommended
 			return $params;
 		}
 
-		foreach ( (array) $_GET as $key => $value ) { // phpcs:ignore WordPress.Security.NonceVerification.Recommended
-			$key = sanitize_key( (string) $key );
-			if ( '' === $key ) {
+		foreach ( designsetgo_query_owned_request_params( sanitize_key( (string) $query_id ) ) as $key => $entry ) {
+			$key = (string) $key;
+			if ( ! in_array( $key, $allowed, true )
+				&& 0 !== strpos( $key, 'filter_' )
+				&& 0 !== strpos( $key, 'query_type_' ) ) {
 				continue;
 			}
-			if ( ! in_array( $key, $allowed, true ) && 0 !== strpos( $key, 'filter_' ) ) {
+			$value = designsetgo_query_sanitize_param_value( $entry['value'] );
+			// An empty scoped value means "this Query clears the bare one".
+			if ( '' === $value || array() === array_filter( (array) $value, 'strlen' ) ) {
 				continue;
 			}
-			if ( is_array( $value ) ) {
-				$params[ $key ] = array_map( 'sanitize_text_field', wp_unslash( $value ) );
-			} else {
-				$params[ $key ] = sanitize_text_field( wp_unslash( (string) $value ) );
-			}
+			$params[ $key ] = is_array( $value ) ? array_values( array_filter( $value, 'strlen' ) ) : $value;
 		}
 
 		return $params;
@@ -532,6 +666,12 @@ if ( ! function_exists( 'designsetgo_query_render' ) ) :
 	 *                                                      block comment strings). The
 	 *                                                      helper splits them here.
 	 *                          - params     (array)        URL filter params.
+	 *                          - refresh_source_post_id (int|null) Post whose
+	 *                                                      content holds the query
+	 *                                                      (0 outside post content),
+	 *                                                      or null to emit no signed
+	 *                                                      refresh source (editor
+	 *                                                      preview, tests).
 	 *                          - wrapper_attrs (string|null) Pre-computed
 	 *                                                      get_block_wrapper_attributes()
 	 *                                                      string (first-paint only;
@@ -542,11 +682,12 @@ if ( ! function_exists( 'designsetgo_query_render' ) ) :
 		$context = wp_parse_args(
 			$context,
 			array(
-				'query_id'      => '',
-				'page'          => 1,
-				'inner_html'    => '',
-				'params'        => array(),
-				'wrapper_attrs' => null,
+				'query_id'               => '',
+				'page'                   => 1,
+				'inner_html'             => '',
+				'params'                 => array(),
+				'refresh_source_post_id' => null,
+				'wrapper_attrs'          => null,
 			)
 		);
 
@@ -563,7 +704,8 @@ if ( ! function_exists( 'designsetgo_query_render' ) ) :
 			(int) $context['page'],
 			$query_id,
 			'class="dsgo-query dsgo-query-region dsgo-query--source-' . sanitize_key( (string) ( $attributes['source'] ?? 'posts' ) ) . '"',
-			array()
+			array(),
+			null === $context['refresh_source_post_id'] ? null : absint( $context['refresh_source_post_id'] )
 		);
 
 		// totalPages/totalItems come from the state registry populated during
@@ -591,19 +733,22 @@ if ( ! function_exists( 'designsetgo_query_render_container' ) ) :
 	 * child in tree order so filters/pagination/no-results appear exactly
 	 * where the author placed them.
 	 *
-	 * @param array  $attributes     Raw block attributes.
-	 * @param array  $parsed_children parse_blocks() entries of the block's innerBlocks.
-	 * @param int    $page           Current pagination page.
-	 * @param string $query_id       Sanitized queryId.
-	 * @param string $wrapper_attrs  Pre-computed get_block_wrapper_attributes()
-	 *                               string for the outer element. IAPI attrs
-	 *                               (data-wp-interactive, data-wp-context,
-	 *                               data-dsgo-query-id) are appended here.
-	 * @param array  $base_context   WP_Block context inherited from the outer
-	 *                               render path (passed to each child render).
+	 * @param array    $attributes             Raw block attributes.
+	 * @param array    $parsed_children        parse_blocks() entries of the block's innerBlocks.
+	 * @param int      $page                   Current pagination page.
+	 * @param string   $query_id               Sanitized queryId.
+	 * @param string   $wrapper_attrs          Pre-computed get_block_wrapper_attributes()
+	 *                                         string for the outer element. IAPI attrs
+	 *                                         (data-wp-interactive, data-wp-context,
+	 *                                         data-dsgo-query-id) are appended here.
+	 * @param array    $base_context           WP_Block context inherited from the outer
+	 *                                         render path (passed to each child render).
+	 * @param int|null $refresh_source_post_id Post whose content holds the query
+	 *                                         (0 outside post content) for the signed
+	 *                                         refresh source, or null to emit none.
 	 * @return string Full HTML for the outer element, including children.
 	 */
-	function designsetgo_query_render_container( array $attributes, array $parsed_children, $page, $query_id, $wrapper_attrs, array $base_context = array() ) {
+	function designsetgo_query_render_container( array $attributes, array $parsed_children, $page, $query_id, $wrapper_attrs, array $base_context = array(), $refresh_source_post_id = null ) {
 		$attributes = designsetgo_query_defaults( $attributes );
 		$source     = sanitize_key( (string) ( $attributes['source'] ?? 'posts' ) );
 
@@ -633,6 +778,7 @@ if ( ! function_exists( 'designsetgo_query_render_container' ) ) :
 		// presentation and treat all children as template blocks.
 		$effective_attrs = $attributes;
 		$template_blocks = array();
+		$host_name       = '';
 
 		if ( $results_child ) {
 			$host_name       = (string) ( $results_child['blockName'] ?? '' );
@@ -686,6 +832,11 @@ if ( ! function_exists( 'designsetgo_query_render_container' ) ) :
 		}
 
 		if ( '' !== $query_id ) {
+			// Record the resolved host so sibling blocks rendered later in the
+			// tree can adapt to the presentation — designsetgo/query-pagination
+			// reads it to decide whether infinite scroll is viable in a carousel.
+			designsetgo_query_set_item_host( $query_id, $host_name );
+
 			$template_html = '';
 			foreach ( $template_blocks as $tb ) {
 				if ( function_exists( 'serialize_block' ) ) {
@@ -698,7 +849,7 @@ if ( ! function_exists( 'designsetgo_query_render_container' ) ) :
 				'page'            => (int) $page,
 				'inner_html'      => $template_html,
 				'full_inner_html' => $template_html,
-				'params'          => designsetgo_query_extract_params_from_request(),
+				'params'          => designsetgo_query_extract_params_from_request( $query_id ),
 				'wrapper_attrs'   => null,
 			);
 
@@ -727,7 +878,7 @@ if ( ! function_exists( 'designsetgo_query_render_container' ) ) :
 			// REST call still returns a usable region.
 			if ( ! $results_child ) {
 				$children_html_direct = (string) $result['html'];
-				$blobs                = designsetgo_query_render_blobs( $query_id, $attributes, $parsed_children );
+				$blobs                = designsetgo_query_render_blobs( $query_id, $attributes, $parsed_children, $refresh_source_post_id );
 				$status               = sprintf(
 					'<div role="status" aria-live="polite" aria-atomic="true" class="screen-reader-text dsgo-query__status" data-dsgo-query-status="%1$s" data-dsgo-total-items="%2$d"></div>',
 					esc_attr( $query_id ),
@@ -740,7 +891,7 @@ if ( ! function_exists( 'designsetgo_query_render_container' ) ) :
 						'page'    => (int) $page,
 						'busy'    => false,
 						'restUrl' => esc_url_raw( rest_url( 'designsetgo/v1/query/render' ) ),
-						'nonce'   => wp_create_nonce( 'wp_rest' ),
+						'nonce'   => designsetgo_query_rest_nonce(),
 					),
 					JSON_HEX_APOS
 				);
@@ -769,6 +920,12 @@ if ( ! function_exists( 'designsetgo_query_render_container' ) ) :
 				'designsetgo/queryId'       => $query_id,
 				'designsetgo/querySource'   => $source,
 				'designsetgo/queryPostType' => (string) ( $attributes['postType'] ?? 'post' ),
+				// Lets a sibling narrow itself to what this query can actually
+				// return — query-filter uses it so it never offers a term the
+				// taxQuery has already excluded.
+				'designsetgo/queryTaxQuery' => isset( $attributes['taxQuery'] ) && is_array( $attributes['taxQuery'] )
+					? $attributes['taxQuery']
+					: array(),
 			)
 		);
 
@@ -818,7 +975,7 @@ if ( ! function_exists( 'designsetgo_query_render_container' ) ) :
 				'page'    => (int) $page,
 				'busy'    => false,
 				'restUrl' => esc_url_raw( rest_url( 'designsetgo/v1/query/render' ) ),
-				'nonce'   => wp_create_nonce( 'wp_rest' ),
+				'nonce'   => designsetgo_query_rest_nonce(),
 			),
 			JSON_HEX_APOS
 		);
@@ -832,9 +989,8 @@ if ( ! function_exists( 'designsetgo_query_render_container' ) ) :
 
 		$merged_wrapper = trim( (string) $wrapper_attrs . ' ' . $iapi_attrs );
 
-		// Blobs + status for IAPI refresh. Blobs carry the attrs + serialized
-		// innerBlocks so the REST refresh can rebuild the same region.
-		$blobs  = designsetgo_query_render_blobs( $query_id, $attributes, $parsed_children );
+		// Signed definition the public refresh route renders from.
+		$blobs  = designsetgo_query_render_blobs( $query_id, $attributes, $parsed_children, $refresh_source_post_id );
 		$status = sprintf(
 			'<div role="status" aria-live="polite" aria-atomic="true" class="screen-reader-text dsgo-query__status" data-dsgo-query-status="%1$s" data-dsgo-total-items="%2$d"></div>',
 			esc_attr( $query_id ),
@@ -855,36 +1011,54 @@ endif;
 if ( ! function_exists( 'designsetgo_query_render_blobs' ) ) :
 
 	/**
-	 * Build the hidden blobs div (attrs + serialized innerBlocks) embedded
-	 * alongside the query region. Referenced by view.js during filter/sort
-	 * refresh so the REST payload can be reconstructed without a round-trip.
+	 * Build the hidden, signed refresh source embedded in the query region.
 	 *
-	 * @param string $query_id       Sanitized queryId.
-	 * @param array  $attributes     Query block attributes (already defaulted).
-	 * @param array  $parsed_children parse_blocks() entries.
-	 * @return string HTML for the blobs div, or empty string when queryId is empty.
+	 * The view script sends it back verbatim on filter / sort / Load more, and
+	 * the public REST route resolves the server-held definition only after
+	 * signature and viewer verification — see DesignSetGo\Blocks\Query\RefreshSource.
+	 *
+	 * @param string   $query_id        Sanitized queryId.
+	 * @param array    $attributes      Query attributes (already defaulted).
+	 * @param array    $parsed_children parse_blocks() entries of the inner blocks.
+	 * @param int|null $source_post_id  Post whose content holds the query (0
+	 *                                  outside post content), or null for none.
+	 * @return string HTML for the blobs div, or empty string when not emitted.
 	 */
-	function designsetgo_query_render_blobs( $query_id, array $attributes, array $parsed_children ) {
-		if ( '' === $query_id ) {
+	function designsetgo_query_render_blobs( $query_id, array $attributes, array $parsed_children, $source_post_id ) {
+		if ( '' === $query_id || null === $source_post_id || ! class_exists( 'DesignSetGo\\Blocks\\Query\\RefreshSource' ) ) {
 			return '';
 		}
-		$flags = JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT;
 
-		$full_inner_html = '';
+		$inner_blocks = '';
 		foreach ( $parsed_children as $child ) {
-			if ( ! empty( $child['blockName'] ) && function_exists( 'serialize_block' ) ) {
-				$full_inner_html .= serialize_block( $child );
+			if ( ! empty( $child['blockName'] ) ) {
+				$inner_blocks .= serialize_block( $child );
 			}
 		}
 
-		return '<div hidden class="dsgo-query__blobs" data-dsgo-blobs-for="' . esc_attr( $query_id ) . '">'
-			. '<script type="application/json" data-dsgo-attrs>'
-			. wp_json_encode( $attributes, $flags )
-			. '</script>'
-			. '<script type="application/json" data-dsgo-inner>'
-			. wp_json_encode( $full_inner_html, $flags )
-			. '</script>'
-			. '</div>';
+		$signed = \DesignSetGo\Blocks\Query\RefreshSource::sign( $query_id, $attributes, $inner_blocks, (int) $source_post_id );
+
+		return '<div hidden class="dsgo-query__blobs" data-dsgo-blobs-for="' . esc_attr( $query_id ) . '"'
+			. ' data-dsgo-refresh-source="' . esc_attr( $signed['source'] ) . '"'
+			. ' data-dsgo-signature="' . esc_attr( $signed['signature'] ) . '"></div>';
+	}
+
+endif;
+
+if ( ! function_exists( 'designsetgo_query_rest_nonce' ) ) :
+
+	/**
+	 * REST nonce for the refresh request — logged-in users only.
+	 *
+	 * A cached page outlives its nonce (12–24h), and core rejects a stale
+	 * X-WP-Nonce with rest_cookie_invalid_nonce before the route's own
+	 * permission check runs. The public route needs no nonce, so visitors get
+	 * none; logged-in users need one so the route can see who they are.
+	 *
+	 * @return string Nonce, or empty string for visitors.
+	 */
+	function designsetgo_query_rest_nonce() {
+		return is_user_logged_in() ? wp_create_nonce( 'wp_rest' ) : '';
 	}
 
 endif;

@@ -187,6 +187,7 @@ class Loader {
 			'designsetgo/icon-list',
 			'designsetgo/icon-list-item',
 			'designsetgo/divider',
+			'designsetgo/star-rating',
 		);
 
 		if ( in_array( $metadata['name'], $icon_blocks, true ) ) {
@@ -280,6 +281,15 @@ class Loader {
 		if ( wp_script_is( 'designsetgo-form-builder-view-script', 'registered' ) ) {
 			wp_set_script_translations(
 				'designsetgo-form-builder-view-script',
+				'designsetgo',
+				DESIGNSETGO_PATH . 'languages'
+			);
+		}
+
+		// Countdown Timer's unit labels are translated by its view script.
+		if ( wp_script_is( 'designsetgo-countdown-timer-view-script', 'registered' ) ) {
+			wp_set_script_translations(
+				'designsetgo-countdown-timer-view-script',
 				'designsetgo',
 				DESIGNSETGO_PATH . 'languages'
 			);

@@ -69,6 +69,27 @@ const styleEntries = globSync('src/blocks/*/style.scss').reduce(
 	{}
 );
 
+// Per-feature frontend bundles for extensions. The same manifest tells PHP
+// (Assets::maybe_enqueue_frontend_on_render) which markup needle enqueues
+// which bundle, so a page only downloads the extensions it actually uses.
+// Emits build/extensions/<name>/frontend.js and build/extensions/<name>/style.css.
+const frontendExtensionEntries = Object.entries(
+	require('./includes/data/frontend-extensions.json')
+).reduce((entries, [name, feature]) => {
+	if (feature.scripts) {
+		entries[`extensions/${name}/frontend`] = feature.scripts.map((file) =>
+			path.resolve(process.cwd(), file)
+		);
+	}
+	if (feature.style) {
+		entries[`extensions/${name}/style`] = path.resolve(
+			process.cwd(),
+			feature.style
+		);
+	}
+	return entries;
+}, {});
+
 // Build config for script-module view.js (IAPI blocks). Outputs native ES
 // modules that import `@wordpress/interactivity` via the browser's native
 // module resolver (resolved by WP's importmap). This is a separate webpack
@@ -220,6 +241,14 @@ module.exports = [
 				'utils',
 				'sticky-header.js'
 			),
+			// Interaction layers frontend runtime
+			'extensions/interactions': path.resolve(
+				process.cwd(),
+				'src',
+				'extensions',
+				'interactions',
+				'frontend.js'
+			),
 			// Icon injector frontend script
 			'frontend/lazy-icon-injector': path.resolve(
 				process.cwd(),
@@ -249,6 +278,8 @@ module.exports = [
 				'query-filter-index-dashboard',
 				'index.js'
 			),
+			// Per-feature extension frontend bundles (includes/data/frontend-extensions.json)
+			...frontendExtensionEntries,
 			// Block-specific entries (auto-detected from src/blocks/*/index.js)
 			...blockEntries,
 			// Block-specific view scripts (auto-detected from src/blocks/*/view.js)
@@ -263,6 +294,25 @@ module.exports = [
 			// Copy block style variations and admin assets to build directory
 			new CopyWebpackPlugin({
 				patterns: [
+					// Every registered block needs its current metadata beside the
+					// compiled assets so WordPress can discover view scripts and styles.
+					{
+						from: 'src/blocks/*/block.json',
+						to: ({ absoluteFilename }) => {
+							const normalized = absoluteFilename.replace(
+								/\\/g,
+								'/'
+							);
+							const match = normalized.match(
+								/blocks\/([^/]+)\/block\.json$/
+							);
+
+							return match
+								? `blocks/${match[1]}/block.json`
+								: 'blocks/[name][ext]';
+						},
+						noErrorOnMissing: false,
+					},
 					{
 						from: 'src/blocks/*/styles/*.json',
 						to: ({ absoluteFilename }) => {
@@ -293,6 +343,17 @@ module.exports = [
 						to: 'blocks/query/render-helpers.php',
 						noErrorOnMissing: true,
 					},
+					// No noErrorOnMissing: render-helpers.php and the filter
+					// render require these unconditionally, so a missing copy
+					// must fail the build.
+					{
+						from: 'src/blocks/query/param-scoping.php',
+						to: 'blocks/query/param-scoping.php',
+					},
+					{
+						from: 'src/blocks/query/filter-links.php',
+						to: 'blocks/query/filter-links.php',
+					},
 					{
 						from: 'src/blocks/query/render-posts.php',
 						to: 'blocks/query/render-posts.php',
@@ -312,6 +373,21 @@ module.exports = [
 						from: 'src/blocks/query/render-relationship.php',
 						to: 'blocks/query/render-relationship.php',
 						noErrorOnMissing: true,
+					},
+					{
+						from: 'src/blocks/query/render-woo.php',
+						to: 'blocks/query/render-woo.php',
+						noErrorOnMissing: true,
+					},
+					// Copy chart block helper PHP files to build so render.php
+					// can require_once them from build/blocks/chart/. A glob so
+					// renaming one cannot silently outrun this config; these are
+					// required unconditionally, so a miss must fail the build
+					// rather than fatal at render time.
+					{
+						from: 'src/blocks/chart/chart-*.php',
+						to: 'blocks/chart/[name][ext]',
+						noErrorOnMissing: false,
 					},
 				],
 			}),

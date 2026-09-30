@@ -132,6 +132,9 @@ class Plugin {
 		'lineargradient',
 		'radialgradient',
 		'stop',
+		'text',
+		'textpath',
+		'tspan',
 	);
 
 	/**
@@ -179,6 +182,13 @@ class Plugin {
 		'aria-label'          => true,
 		'role'                => true,
 		'focusable'           => true,
+		'href'                => true,
+		'startoffset'         => true,
+		'direction'           => true,
+		// <tspan> offsets: Text Path wraps its text in a <tspan dy> when
+		// pathPadding is non-zero, so both axes must survive wp_kses_post().
+		'dx'                  => true,
+		'dy'                  => true,
 		// Gradient stop attributes.
 		'offset'              => true,
 		'stop-color'          => true,
@@ -310,6 +320,20 @@ class Plugin {
 	public $assets;
 
 	/**
+	 * Per-feature extension frontend bundles.
+	 *
+	 * @var Extension_Bundles
+	 */
+	public $extension_bundles;
+
+	/**
+	 * Soft-navigation asset manifest.
+	 *
+	 * @var Frontend_Asset_Manifest
+	 */
+	public $frontend_asset_manifest;
+
+	/**
 	 * Blocks Loader instance.
 	 *
 	 * @var Blocks\Loader
@@ -364,6 +388,20 @@ class Plugin {
 	 * @var Scroll_Marquee_Styles
 	 */
 	public $scroll_marquee_styles;
+
+	/**
+	 * Countdown Timer Timezone instance.
+	 *
+	 * @var Countdown_Timer_Timezone
+	 */
+	public $countdown_timer_timezone;
+
+	/**
+	 * Render-time image attributes for static blocks (Hotspot, Card).
+	 *
+	 * @var Static_Block_Images
+	 */
+	public $static_block_images;
 
 	/**
 	 * Admin Menu instance.
@@ -492,6 +530,20 @@ class Plugin {
 	public $style_binding;
 
 	/**
+	 * Interaction layers instance.
+	 *
+	 * @var Interactions
+	 */
+	public $interactions;
+
+	/**
+	 * Schema JSON-LD output instance.
+	 *
+	 * @var SchemaOutput
+	 */
+	public $schema_output;
+
+	/**
 	 * Block Bindings Support instance.
 	 *
 	 * @var Block_Bindings_Support
@@ -559,27 +611,39 @@ class Plugin {
 		$this->load_dependencies();
 		$this->init();
 		add_action( 'admin_init', array( $this, 'maybe_upgrade' ) );
+		add_action( 'admin_notices', array( Admin\SchemaUpgradeNotice::class, 'admin_notice' ) );
+		add_action( 'admin_post_' . Admin\SchemaUpgradeNotice::RETRY_ACTION, array( Admin\SchemaUpgradeNotice::class, 'handle_retry' ) );
+		add_action( 'wp_ajax_' . Admin\SchemaUpgradeNotice::DISMISS_ACTION, array( Admin\SchemaUpgradeNotice::class, 'handle_dismiss' ) );
 	}
 
 	/**
 	 * Load required files.
 	 */
 	private function load_dependencies() {
+		require_once DESIGNSETGO_PATH . 'includes/core/class-translations.php';
+		new Core\Translations();
 		require_once DESIGNSETGO_PATH . 'includes/features/class-block-visibility.php';
 		BlockVisibility::register();
+		require_once DESIGNSETGO_PATH . 'includes/features/class-custom-css-kses.php';
+		Custom_CSS_Kses::register();
 		// --- Core ---
 		require_once DESIGNSETGO_PATH . 'includes/core/class-assets.php';
+		require_once DESIGNSETGO_PATH . 'includes/core/class-extension-bundles.php';
+		require_once DESIGNSETGO_PATH . 'includes/core/class-frontend-asset-manifest.php';
 		require_once DESIGNSETGO_PATH . 'includes/blocks/class-loader.php';
 		// --- Blocks: Forms ---
 		require_once DESIGNSETGO_PATH . 'includes/blocks/forms/field-render-helpers.php';
 		require_once DESIGNSETGO_PATH . 'includes/blocks/forms/class-form-security.php';
+		require_once DESIGNSETGO_PATH . 'includes/blocks/forms/class-form-field-rules.php';
 		require_once DESIGNSETGO_PATH . 'includes/blocks/forms/class-form-handler.php';
 		require_once DESIGNSETGO_PATH . 'includes/blocks/forms/class-form-submissions.php';
 		// --- Blocks: Modal ---
 		require_once DESIGNSETGO_PATH . 'includes/blocks/modal/class-modal-hooks.php';
 		// --- Blocks: Query engine ---
+		require_once DESIGNSETGO_PATH . 'includes/blocks/query/class-query-refresh-source.php';
 		require_once DESIGNSETGO_PATH . 'includes/blocks/query/class-query.php';
 		require_once DESIGNSETGO_PATH . 'includes/blocks/query/class-query-template-controller.php';
+		require_once DESIGNSETGO_PATH . 'includes/blocks/text-path/class-text-path-controller.php';
 		// --- Block Bindings (cross-cutting) ---
 		require_once DESIGNSETGO_PATH . 'includes/bindings/class-query-bindings-helpers.php';
 		require_once DESIGNSETGO_PATH . 'includes/bindings/class-query-bindings.php';
@@ -596,12 +660,15 @@ class Plugin {
 		require_once DESIGNSETGO_PATH . 'includes/dynamic-tags/class-dynamic-tags-sources-site.php';
 		require_once DESIGNSETGO_PATH . 'includes/dynamic-tags/class-dynamic-tags-sources-archive.php';
 		require_once DESIGNSETGO_PATH . 'includes/dynamic-tags/class-dynamic-tags-sources-user.php';
+		require_once DESIGNSETGO_PATH . 'includes/dynamic-tags/class-dynamic-tags-sources-woo.php';
 		require_once DESIGNSETGO_PATH . 'includes/dynamic-tags/class-dynamic-tags-field-discovery.php';
 		require_once DESIGNSETGO_PATH . 'includes/dynamic-tags/class-dynamic-tags-image-resolver.php';
 		require_once DESIGNSETGO_PATH . 'includes/dynamic-tags/class-dynamic-tags-rest.php';
 		require_once DESIGNSETGO_PATH . 'includes/dynamic-tags/class-dynamic-tags-bootstrap.php';
 
 		require_once DESIGNSETGO_PATH . 'includes/blocks/query/class-query-filter-index.php';
+		require_once DESIGNSETGO_PATH . 'includes/core/class-schema-upgrader.php';
+		require_once DESIGNSETGO_PATH . 'includes/admin/class-schema-upgrade-notice.php';
 		require_once DESIGNSETGO_PATH . 'includes/blocks/query/class-query-filter-index-hooks.php';
 		require_once DESIGNSETGO_PATH . 'includes/blocks/query/class-query-filter-index-rebuilder.php';
 		require_once DESIGNSETGO_PATH . 'includes/blocks/query/class-query-filter-registry.php';
@@ -648,8 +715,13 @@ class Plugin {
 		require_once DESIGNSETGO_PATH . 'includes/features/class-icon-injector.php';
 		require_once DESIGNSETGO_PATH . 'includes/features/class-button-global-styles.php';
 		require_once DESIGNSETGO_PATH . 'includes/features/class-scroll-marquee-styles.php';
+		require_once DESIGNSETGO_PATH . 'includes/features/class-countdown-timer-timezone.php';
+		require_once DESIGNSETGO_PATH . 'includes/features/class-static-block-images.php';
 		require_once DESIGNSETGO_PATH . 'includes/features/class-extension-attributes.php';
 		require_once DESIGNSETGO_PATH . 'includes/features/class-style-binding.php';
+		require_once DESIGNSETGO_PATH . 'includes/features/class-interactions.php';
+		require_once DESIGNSETGO_PATH . 'includes/features/class-schema-output.php';
+		require_once DESIGNSETGO_PATH . 'includes/bindings/class-bindings-html-processor.php';
 		require_once DESIGNSETGO_PATH . 'includes/bindings/class-block-bindings-support.php';
 		require_once DESIGNSETGO_PATH . 'includes/data/svg-pattern-data.php';
 		require_once DESIGNSETGO_PATH . 'includes/features/class-svg-pattern-renderer.php';
@@ -701,6 +773,8 @@ class Plugin {
 		$this->blocks                 = new Blocks\Loader();
 		$this->extension_attrs        = new Extension_Attributes();
 		$this->style_binding          = new StyleBinding();
+		$this->interactions           = new Interactions();
+		$this->schema_output          = new SchemaOutput();
 		$this->block_bindings_support = new Block_Bindings_Support();
 		$this->block_bindings_support->register();
 		$this->modal_hooks      = new Blocks\Modal_Hooks();
@@ -708,6 +782,7 @@ class Plugin {
 		$this->form_submissions = new Blocks\Form_Submissions();
 		$this->query_controller = new Blocks\Query\Controller();
 		add_action( 'rest_api_init', array( 'DesignSetGo\Blocks\Query\Template_Controller', 'register_routes' ) );
+		add_action( 'rest_api_init', array( 'DesignSetGo\Blocks\Text_Path\Controller', 'register_routes' ) );
 		$this->query_bindings = new Blocks\Query\Bindings();
 		$this->dynamic_tags   = new Blocks\DynamicTags\Bootstrap();
 		$this->filter_index   = new Blocks\Query\FilterIndex();
@@ -735,6 +810,16 @@ class Plugin {
 		$this->button_global_styles->init();
 		$this->scroll_marquee_styles = new Scroll_Marquee_Styles();
 		$this->scroll_marquee_styles->init();
+		$this->countdown_timer_timezone = new Countdown_Timer_Timezone();
+		$this->countdown_timer_timezone->init();
+		$this->static_block_images = new Static_Block_Images();
+		$this->static_block_images->init();
+
+		// Per-feature extension bundles, and the manifest that loads blocks'
+		// and extensions' assets after a soft navigation.
+		$this->extension_bundles       = new Extension_Bundles();
+		$this->frontend_asset_manifest = new Frontend_Asset_Manifest();
+
 		$this->llms_txt = new LLMS_Txt\Controller();
 
 		// Initialize admin-only features.
@@ -787,25 +872,11 @@ class Plugin {
 	 * Running in the constructor caused phpstan analysis failures because
 	 * FilterIndex::install() requires that file at analysis time.
 	 *
-	 * Compares the stored designsetgo_db_version option against
-	 * DESIGNSETGO_VERSION and installs missing schema when the plugin
-	 * moves past a version that introduced a schema change.
+	 * The gate and the failure backoff live in Core\SchemaUpgrader, the
+	 * notice in Admin\SchemaUpgradeNotice; this stays as the hook target.
 	 */
 	public function maybe_upgrade(): void {
-		$stored = get_option( 'designsetgo_db_version', '0.0.0' );
-
-		if ( version_compare( $stored, '2.2.0', '<' ) ) {
-			Blocks\Query\FilterIndex::install();
-			// Only seal the upgrade gate after verifying the table actually
-			// exists. Previously the version was bumped unconditionally, so a
-			// silent dbDelta failure (permissions, disk full, early-load order
-			// quirks) left the option at 2.2.0 with no table, and the gate
-			// never retried on subsequent requests.
-			Blocks\Query\FilterIndex::reset_table_cache();
-			if ( Blocks\Query\FilterIndex::table_exists() ) {
-				update_option( 'designsetgo_db_version', '2.2.0', false );
-			}
-		}
+		Core\SchemaUpgrader::maybe_upgrade();
 	}
 
 	/**
@@ -853,7 +924,7 @@ class Plugin {
 				array(
 					'googleMapsApiKey'    => ! empty( $integrations_settings['google_maps_api_key'] ) ? esc_js( $integrations_settings['google_maps_api_key'] ) : '',
 					'turnstileSiteKey'    => ! empty( $integrations_settings['turnstile_site_key'] ) ? esc_js( $integrations_settings['turnstile_site_key'] ) : '',
-					'turnstileConfigured' => ! empty( $integrations_settings['turnstile_site_key'] ) && ! empty( $integrations_settings['turnstile_secret_key'] ),
+					'turnstileConfigured' => \DesignSetGo\Blocks\Form_Security::is_turnstile_configured(),
 				)
 			);
 		}
@@ -888,7 +959,7 @@ class Plugin {
 			);
 		}
 
-		// The `dsgoSettings` payload (excluded blocks, extension allowlist) is
+		// The `dsgoSettings` payload (excluded blocks, disabled extensions) is
 		// intentionally NOT localized here. It rides `enqueue_block_assets`
 		// instead so it reaches the iframed editor canvas — see
 		// Assets::localize_extension_settings() for the full rationale.

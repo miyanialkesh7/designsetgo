@@ -47,8 +47,10 @@ abstract class Abstract_Ability {
 	 * - input_schema: JSON Schema for inputs
 	 * - output_schema: JSON Schema for outputs
 	 * - show_in_rest: (bool) Expose via REST API (default true). Moved into meta by register().
+	 * - public: (bool) WP 7.1+ unified external-client exposure flag (MCP, AI agents).
+	 *   Defaults to show_in_rest. Moved into meta by register().
 	 * - annotations: (array) Behavioral hints — readonly, destructive, idempotent. Moved into meta by register().
-	 * - meta: (array) Additional metadata. WP_Ability stores show_in_rest and annotations here.
+	 * - meta: (array) Additional metadata. WP_Ability stores show_in_rest, public and annotations here.
 	 *
 	 * Note: execute_callback is added automatically during registration.
 	 *
@@ -65,18 +67,160 @@ abstract class Abstract_Ability {
 	abstract public function execute( array $input );
 
 	/**
-	 * Register this ability with WordPress.
+	 * Public entry point for an ability invocation.
 	 *
-	 * @return void
+	 * This, not execute(), is what gets registered as the ability's
+	 * execute_callback. It screens the input for parameters the ability does
+	 * not accept and answers with a diagnostic the caller can act on.
+	 *
+	 * Why not simply leave `additionalProperties: false` on the input schema
+	 * and let WP_Ability::validate_input() reject the call? Because the reply
+	 * never reaches the agent. The MCP bridge these abilities are invoked
+	 * through (mcp-adapter-initializer's invoke-ability tool) collapses every
+	 * WP_Error to the fixed string "Ability execution failed.", so a caller
+	 * that sends one misnamed parameter is told only that something went
+	 * wrong. In one observed session that cost the agent its whole nested
+	 * payload: it fell back to rebuilding the tree one call at a time and
+	 * corrupted the page in the process.
+	 *
+	 * A returned array is passed through the bridge intact, so input problems
+	 * are reported as data — `success: false` plus the offending parameter
+	 * names — rather than as a WP_Error. register() strips the schema's
+	 * `additionalProperties: false` for the same reason: core would otherwise
+	 * reject the call before this method ever runs. Rejection is just as
+	 * strict; only the wording survives the trip.
+	 *
+	 * @param array<string, mixed> $input Input parameters.
+	 * @return array<string, mixed>|WP_Error Result data, input diagnostic, or error.
 	 */
-	public function register(): void {
-		if ( ! class_exists( 'WP_Ability' ) ) {
-			return;
+	public function run( array $input ) {
+		$diagnostic = $this->check_unknown_input( $input );
+		if ( null !== $diagnostic ) {
+			return $diagnostic;
 		}
 
-		$config                     = $this->get_config();
-		$config['execute_callback'] = array( $this, 'execute' );
+		return $this->execute( $input );
+	}
 
+	/**
+	 * Screen input for parameters this ability does not declare.
+	 *
+	 * Only applies when the ability's own input schema opts into strictness
+	 * with `additionalProperties: false`; abilities that accept open-ended
+	 * input are left alone.
+	 *
+	 * @param array<string, mixed> $input Input parameters.
+	 * @return array<string, mixed>|null Diagnostic payload, or null when input is acceptable.
+	 */
+	protected function check_unknown_input( array $input ): ?array {
+		$config = $this->get_config();
+		$schema = $config['input_schema'] ?? array();
+
+		if ( ! isset( $schema['additionalProperties'] ) || false !== $schema['additionalProperties'] ) {
+			return null;
+		}
+
+		// An ability that takes no input at all declares `properties` as an
+		// empty stdClass so it encodes as `{}` rather than `[]` in JSON.
+		$properties = $schema['properties'] ?? array();
+		if ( $properties instanceof \stdClass ) {
+			$properties = get_object_vars( $properties );
+		}
+
+		if ( ! is_array( $properties ) ) {
+			return null;
+		}
+
+		$supported = array_keys( $properties );
+
+		$unknown = array_values( array_diff( array_keys( $input ), $supported ) );
+		if ( empty( $unknown ) ) {
+			return null;
+		}
+
+		$suggestions = array();
+		foreach ( $unknown as $name ) {
+			$closest = $this->closest_parameter( (string) $name, $supported );
+			if ( null !== $closest ) {
+				$suggestions[ $name ] = $closest;
+			}
+		}
+
+		$message = sprintf(
+			/* translators: 1: ability name, 2: comma-separated unknown parameters, 3: comma-separated supported parameters */
+			__( '%1$s does not accept the parameter(s): %2$s. Supported parameters are: %3$s. Nothing was changed.', 'designsetgo' ),
+			$this->get_name(),
+			implode( ', ', $unknown ),
+			implode( ', ', $supported )
+		);
+
+		foreach ( $suggestions as $name => $closest ) {
+			$message .= ' ' . sprintf(
+				/* translators: 1: the parameter the caller sent, 2: the closest supported parameter */
+				__( 'Did you mean "%2$s" instead of "%1$s"?', 'designsetgo' ),
+				$name,
+				$closest
+			);
+		}
+
+		return array(
+			'success'              => false,
+			'error_code'           => 'designsetgo_unknown_parameter',
+			'message'              => $message,
+			'unknown_parameters'   => $unknown,
+			'supported_parameters' => $supported,
+			'did_you_mean'         => $suggestions,
+		);
+	}
+
+	/**
+	 * Find the supported parameter closest to a caller-supplied name.
+	 *
+	 * Catches the near-misses agents actually make - casing slips such as
+	 * innerBlocks/inner_blocks, or a singular/plural mix-up - without
+	 * guessing wildly at unrelated names.
+	 *
+	 * @param string             $name      Parameter the caller sent.
+	 * @param array<int, string> $supported Supported parameter names.
+	 * @return string|null Closest supported name, or null when nothing is close.
+	 */
+	private function closest_parameter( string $name, array $supported ): ?string {
+		$normalise = static function ( string $value ): string {
+			return strtolower( str_replace( array( '_', '-' ), '', $value ) );
+		};
+
+		$needle = $normalise( $name );
+		$best   = null;
+		$score  = PHP_INT_MAX;
+
+		foreach ( $supported as $candidate ) {
+			$distance = levenshtein( $needle, $normalise( (string) $candidate ) );
+			if ( $distance < $score ) {
+				$score = $distance;
+				$best  = (string) $candidate;
+			}
+		}
+
+		// Anything further than a third of the name's length is a different
+		// word, not a typo.
+		$tolerance = max( 1, (int) floor( strlen( $needle ) / 3 ) );
+
+		return ( null !== $best && $score <= $tolerance ) ? $best : null;
+	}
+
+	/**
+	 * Normalise an ability config into the shape WP_Ability expects.
+	 *
+	 * WP_Ability::__construct emits a _doing_it_wrong notice for any unknown
+	 * top-level property, so properties it only recognises under `meta` are
+	 * moved there. Kept separate from register() so the resolution rules —
+	 * particularly the WP 7.1 `public` flag — are testable without the
+	 * Abilities API being present.
+	 *
+	 * @param array<string, mixed> $config Raw config from get_config().
+	 * @return array<string, mixed> Normalised config.
+	 */
+	public static function normalize_config( array $config ): array {
 		// Ensure meta array exists.
 		if ( ! isset( $config['meta'] ) || ! is_array( $config['meta'] ) ) {
 			$config['meta'] = array();
@@ -89,6 +233,32 @@ abstract class Abstract_Ability {
 		} elseif ( ! isset( $config['meta']['show_in_rest'] ) ) {
 			$config['meta']['show_in_rest'] = true;
 		}
+
+		// WP 7.1 added meta.public: one high-level flag saying an ability is
+		// meant for external clients, which every channel reads instead of each
+		// one carrying its own switch. show_in_rest still wins for REST when
+		// both are set, so this only decides the channels REST does not cover
+		// (MCP adapters, AI agents). Core defaults it to false, so leaving it
+		// unset would hide every DesignSetGo ability from exactly the agent
+		// clients these abilities exist to serve, even though they stay
+		// reachable over REST.
+		//
+		// Default it to the resolved show_in_rest: an ability we already
+		// publish over REST is one we intend external clients to use. An
+		// ability can still opt out by declaring `public` itself.
+		if ( isset( $config['public'] ) ) {
+			$config['meta']['public'] = $config['public'];
+			unset( $config['public'] );
+		} elseif ( ! isset( $config['meta']['public'] ) ) {
+			$config['meta']['public'] = $config['meta']['show_in_rest'];
+		}
+
+		// WP 7.1 throws InvalidArgumentException when either flag is a
+		// non-boolean, where 6.9/7.0 accepted anything truthy. Normalise here
+		// so a stray 1 or 'yes' in an ability's config cannot take down
+		// registration for the whole plugin.
+		$config['meta']['show_in_rest'] = (bool) $config['meta']['show_in_rest'];
+		$config['meta']['public']       = (bool) $config['meta']['public'];
 
 		// Move annotations into meta (WP 6.9 expects it nested in meta, not top-level).
 		if ( isset( $config['annotations'] ) ) {
@@ -104,6 +274,34 @@ abstract class Abstract_Ability {
 			$config['meta']['keywords'] = $config['keywords'];
 			unset( $config['keywords'] );
 		}
+
+		return $config;
+	}
+
+	/**
+	 * Register this ability with WordPress.
+	 *
+	 * @return void
+	 */
+	public function register(): void {
+		if ( ! class_exists( 'WP_Ability' ) ) {
+			return;
+		}
+
+		$config = self::normalize_config( $this->get_config() );
+
+		// run() screens unknown parameters itself and reports them in a form
+		// that survives the MCP bridge. Core's own additionalProperties check
+		// would fire first and return a WP_Error the bridge flattens to
+		// "Ability execution failed.", so the flag is dropped from the
+		// registered schema. See run() for the full reasoning. The schema
+		// returned by get_config() keeps the flag, so it stays the record of
+		// which parameters an ability accepts.
+		if ( isset( $config['input_schema']['additionalProperties'] ) && false === $config['input_schema']['additionalProperties'] ) {
+			unset( $config['input_schema']['additionalProperties'] );
+		}
+
+		$config['execute_callback'] = array( $this, 'run' );
 
 		// wp_register_ability() is a WP 6.9+ function, but this plugin supports
 		// WP 6.7+. This method only runs on the wp_abilities_api_init hook, which
@@ -139,7 +337,7 @@ abstract class Abstract_Ability {
 
 		if ( ! $post ) {
 			return new WP_Error(
-				'invalid_post',
+				'designsetgo_invalid_post',
 				__( 'Post not found.', 'designsetgo' ),
 				array( 'status' => 404 )
 			);
@@ -210,25 +408,25 @@ abstract class Abstract_Ability {
 	 */
 	private function get_default_status_for_error( string $code ): int {
 		$status_map = array(
-			'invalid_post'             => 404,
-			'post_not_found'           => 404,
-			'block_not_found'          => 404,
-			'not_found'                => 404,
-			'permission_denied'        => 403,
-			'rest_forbidden'           => 403,
-			'unauthorized'             => 401,
-			'missing_post_id'          => 400,
-			'missing_block_name'       => 400,
-			'missing_settings'         => 400,
-			'missing_animation'        => 400,
-			'missing_faqs'             => 400,
-			'missing_css'              => 400,
-			'missing_operations'       => 400,
-			'missing_block_identifier' => 400,
-			'missing_attributes'       => 400,
-			'invalid_input'            => 400,
-			'validation_failed'        => 400,
-			'block_name_mismatch'      => 400,
+			'designsetgo_invalid_post'             => 404,
+			'designsetgo_post_not_found'           => 404,
+			'designsetgo_block_not_found'          => 404,
+			'designsetgo_not_found'                => 404,
+			'designsetgo_permission_denied'        => 403,
+			'rest_forbidden'                       => 403,
+			'designsetgo_unauthorized'             => 401,
+			'designsetgo_missing_post_id'          => 400,
+			'designsetgo_missing_block_name'       => 400,
+			'designsetgo_missing_settings'         => 400,
+			'designsetgo_missing_animation'        => 400,
+			'designsetgo_missing_faqs'             => 400,
+			'designsetgo_missing_css'              => 400,
+			'designsetgo_missing_operations'       => 400,
+			'designsetgo_missing_block_identifier' => 400,
+			'designsetgo_missing_attributes'       => 400,
+			'designsetgo_invalid_input'            => 400,
+			'designsetgo_validation_failed'        => 400,
+			'designsetgo_block_name_mismatch'      => 400,
 		);
 
 		return $status_map[ $code ] ?? 400; // Default to Bad Request.
@@ -297,7 +495,7 @@ abstract class Abstract_Ability {
 					$valid = rest_validate_value_from_schema( $value, $schema['properties'][ $key ], $key );
 					if ( is_wp_error( $valid ) ) {
 						return $this->error(
-							'validation_failed',
+							'designsetgo_validation_failed',
 							$valid->get_error_message(),
 							array( 'field' => $key )
 						);

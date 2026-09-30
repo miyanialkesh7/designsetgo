@@ -19,8 +19,8 @@ npm run build
 
 **WordPress will be available at:**
 
-- Frontend: <http://localhost:8888>
-- Admin: <http://localhost:8888/wp-admin>
+- Frontend: <http://localhost:9451>
+- Admin: <http://localhost:9451/wp-admin>
 - Credentials: `admin` / `password`
 
 ## 3. Run Tests
@@ -35,6 +35,11 @@ npm run test:e2e
 # PHP unit tests (PHPUnit)
 npm run test:php
 ```
+
+E2E setup temporarily sets the test administrator’s editor language to English
+(`en_US`) because the suite uses English controls. Teardown restores the previous
+user locale. The site language is unchanged; map migration also has an explicit
+German-editor regression check. This setup requires access to the wp-env CLI.
 
 ---
 

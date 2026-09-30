@@ -8,6 +8,8 @@
  * @package
  */
 
+import { wallClockInZone } from '../../../src/blocks/countdown-timer/utils/timezone';
+
 /**
  * Create a countdown timer DOM fixture.
  *
@@ -163,6 +165,65 @@ describe('Countdown Timer - Frontend', () => {
 	afterEach(() => {
 		jest.useRealTimers();
 		cleanup();
+	});
+
+	describe('Hidden tab', () => {
+		const setHidden = (hidden) => {
+			Object.defineProperty(document, 'hidden', {
+				configurable: true,
+				get: () => hidden,
+			});
+			document.dispatchEvent(new Event('visibilitychange'));
+		};
+
+		afterEach(() => {
+			delete document.hidden;
+		});
+
+		test('stops ticking while hidden and catches up on return', () => {
+			const timer = createTimerFixture({
+				targetDatetime: futureDate({ minutes: 10 }),
+			});
+			const observer = loadView();
+			simulateIntersection(observer, timer);
+			expect(getUnitNumber(timer, 'seconds')).toBe('00');
+
+			setHidden(true);
+			const setIntervalSpy = jest.spyOn(global, 'setInterval');
+			jest.advanceTimersByTime(5000);
+			// Nothing ticked while hidden, so the display is stale.
+			expect(getUnitNumber(timer, 'minutes')).toBe('10');
+
+			setHidden(false);
+			// Recomputed from the clock straight away, then ticking resumes.
+			expect(getUnitNumber(timer, 'minutes')).toBe('09');
+			expect(getUnitNumber(timer, 'seconds')).toBe('55');
+			expect(setIntervalSpy).toHaveBeenCalledTimes(1);
+		});
+
+		test('stops ticking and listening once the timer leaves the page', () => {
+			const timer = createTimerFixture({
+				targetDatetime: futureDate({ minutes: 10 }),
+			});
+			const observer = loadView();
+			simulateIntersection(observer, timer);
+
+			const removeSpy = jest.spyOn(document, 'removeEventListener');
+			// A soft navigation swaps the content out.
+			timer.remove();
+			jest.advanceTimersByTime(1000);
+
+			expect(removeSpy).toHaveBeenCalledWith(
+				'visibilitychange',
+				expect.any(Function)
+			);
+
+			// Returning to the tab must not restart it.
+			const setIntervalSpy = jest.spyOn(global, 'setInterval');
+			setHidden(true);
+			setHidden(false);
+			expect(setIntervalSpy).not.toHaveBeenCalled();
+		});
 	});
 
 	describe('Time display', () => {
@@ -363,7 +424,7 @@ describe('Countdown Timer - Frontend', () => {
 			expect(observer.observe).toHaveBeenCalled();
 		});
 
-		test('does not initialize until element is in viewport', () => {
+		test('shows values at once but only ticks once in the viewport', () => {
 			const target = futureDate({ days: 5 });
 			const timer = createTimerFixture({
 				targetDatetime: target,
@@ -371,14 +432,50 @@ describe('Countdown Timer - Frontend', () => {
 
 			const observer = loadView();
 
-			// Before intersection: numbers should remain at the initial "00"
-			expect(getUnitNumber(timer, 'days')).toBe('00');
+			// Before intersection: the saved "00" and untranslated labels are
+			// already replaced, so a timer below the fold never shows them...
+			expect(getUnitNumber(timer, 'days')).toBe('05');
+			// ...but nothing ticks until the timer is near the viewport.
+			expect(jest.getTimerCount()).toBe(0);
 
 			// Simulate entering viewport
 			simulateIntersection(observer, timer);
 
-			// After intersection: numbers should be updated
 			expect(getUnitNumber(timer, 'days')).toBe('05');
+			expect(jest.getTimerCount()).toBeGreaterThan(0);
+		});
+	});
+	describe('Timezone on the first render', () => {
+		// A timezoneless wall clock must be read in the site zone from the
+		// very first render, before the observer starts the ticking: a timer
+		// below the fold otherwise shows a UTC reading until it is scrolled to.
+		test('reads a timezoneless target in data-site-timezone before intersecting', () => {
+			const instant = Date.now() + (5 * 3600 + 30) * 1000;
+			const timer = createTimerFixture({
+				targetDatetime: wallClockInZone(instant, 'Asia/Kolkata'),
+			});
+			timer.dataset.siteTimezone = 'Asia/Kolkata';
+
+			loadView();
+
+			expect(getUnitNumber(timer, 'hours')).toBe('05');
+		});
+
+		// Markup without the attribute (a page cached before the update)
+		// keeps the old browser-local reading instead of assuming UTC.
+		test('keeps the browser-local reading when data-site-timezone is missing', () => {
+			const local = new Date(Date.now() + (5 * 3600 + 30) * 1000);
+			const pad = (n) => String(n).padStart(2, '0');
+			const wall = `${local.getFullYear()}-${pad(local.getMonth() + 1)}-${pad(
+				local.getDate()
+			)}T${pad(local.getHours())}:${pad(local.getMinutes())}:${pad(
+				local.getSeconds()
+			)}`;
+			const timer = createTimerFixture({ targetDatetime: wall });
+
+			loadView();
+
+			expect(getUnitNumber(timer, 'hours')).toBe('05');
 		});
 	});
 });

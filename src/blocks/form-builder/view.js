@@ -113,6 +113,10 @@ function initFormBuilder() {
 			typeof dsgoIntegrations !== 'undefined'
 				? dsgoIntegrations.turnstileSiteKey
 				: null;
+		// Localized as "1" / "" (wp_localize_script stringifies booleans).
+		const turnstileConfigured =
+			typeof dsgoIntegrations !== 'undefined' &&
+			Boolean(dsgoIntegrations.turnstileConfigured);
 		let turnstileTokenField = null;
 
 		if (turnstileEnabled) {
@@ -122,8 +126,15 @@ function initFormBuilder() {
 			formElement.appendChild(turnstileTokenField);
 		}
 
-		// Initialize Turnstile if enabled
-		if (turnstileEnabled && turnstileContainer && turnstileSiteKey) {
+		// Render the widget only when the server can verify its token too. With
+		// just a site key it would show a challenge nothing checks; the server
+		// then turns the form away with a message instead.
+		if (
+			turnstileEnabled &&
+			turnstileContainer &&
+			turnstileSiteKey &&
+			turnstileConfigured
+		) {
 			loadTurnstileScript()
 				.then(() => {
 					if (!window.turnstile) {
@@ -136,6 +147,10 @@ function initFormBuilder() {
 							sitekey: turnstileSiteKey,
 							theme: 'auto',
 							size: 'normal',
+							// The container sits inside the <form>, so Turnstile's default
+							// hidden cf-turnstile-response input would be submitted as a
+							// form field. The callback below already carries the token.
+							'response-field': false,
 							// Mode (managed/non-interactive/invisible) is configured in Cloudflare dashboard
 							callback: (token) => {
 								turnstileToken = token;
@@ -429,6 +444,8 @@ function initFormBuilder() {
 					fields,
 					honeypot: honeypot || '',
 					timestamp: timestamp || Date.now(),
+					// Form IDs can repeat across pages; this picks the copy on this page.
+					sourcePostId: parseInt(designsetgoForm.postId, 10) || 0,
 					// Include Turnstile token if available (graceful degradation: empty if failed)
 					turnstile_token: turnstileToken || '',
 				});

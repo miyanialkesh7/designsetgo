@@ -24,6 +24,102 @@ if ( ! defined( 'ABSPATH' ) ) {
 class Block_Configurator {
 
 	/**
+	 * Button label attributes that hold rich text limited to bold and italic.
+	 *
+	 * Only attributes whose save() renders them with RichText.Content (block.json
+	 * `source: html`) and that Block_Inserter emits with wp_kses_post() belong
+	 * here. Anything else would stage markup that save() escapes differently and
+	 * the editor would flag the block as invalid. The labels sit inside an <a> or
+	 * <button>, so they take the narrow allow-list in sanitize_button_label()
+	 * that mirrors the editor's allowedFormats (core/bold, core/italic), never
+	 * links or other interactive content.
+	 *
+	 * @var array<string, array<int, string>>
+	 */
+	private const BUTTON_LABEL_ATTRIBUTES = array(
+		'designsetgo/icon-button'   => array( 'text' ),
+		'designsetgo/modal-trigger' => array( 'text' ),
+	);
+
+	/**
+	 * How each rich-text attribute is sanitized, per block.
+	 *
+	 * The source of truth for WHICH attributes belong here is block.json: an
+	 * attribute with `source: "html"` or `source: "text"` is read back out of
+	 * the markup rather than the block comment, so save() renders it and the
+	 * inserter has to emit it the same way. Abilities_Rich_Text_Policy_Test
+	 * diffs these keys against the live registry in both directions, so a new
+	 * sourced attribute fails until it is classified, and an entry for a
+	 * deleted one fails too.
+	 *
+	 * Three policies:
+	 *
+	 * - 'inline' - the full inline allow-list: links, spans, em/strong/mark/code.
+	 * - 'label'  - the narrow allow-list for text inside an <a> or <button>:
+	 *              strong, em, b, i, br, no attributes. A nested <a> would break
+	 *              parity with save(), which renders the label inside one.
+	 * - 'plain'  - sanitize_text_field(). Correct for `source: "text"`, where
+	 *              RichText stores TEXT and save() escapes it on the way out.
+	 *
+	 * Getting this wrong is invisible to block validation. For a `source: html`
+	 * attribute the value lives in the MARKUP, so stripping the tags here means
+	 * the parser reads the attribute back stripped, save() reproduces exactly
+	 * that, and the block is perfectly valid - with the author's formatting
+	 * silently gone. `Care <em>begins</em>` shipped as `Care begins` that way.
+	 * Only Abilities_Rich_Text_Fidelity_Test can see it.
+	 *
+	 * @var array<string, array<string, string>>
+	 */
+	private const RICH_TEXT_ATTRIBUTES = array(
+		'designsetgo/accordion-item'    => array( 'title' => 'inline' ),
+		'designsetgo/card'              => array(
+			// badgeText is `source: text`, so it is plain by definition.
+			'badgeText' => 'plain',
+			'title'     => 'inline',
+			'subtitle'  => 'inline',
+			'bodyText'  => 'inline',
+		),
+		// featuredBadgeText is `source: text`: the "Popular" fallback read back
+		// from the stored badge (see comparison-table/save.js).
+		'designsetgo/comparison-table'  => array( 'featuredBadgeText' => 'plain' ),
+		'designsetgo/countdown-timer'   => array( 'completionMessage' => 'plain' ),
+		'designsetgo/counter'           => array( 'label' => 'plain' ),
+		'designsetgo/form-builder'      => array( 'submitButtonText' => 'plain' ),
+		'designsetgo/heading-segment'   => array( 'content' => 'inline' ),
+		'designsetgo/icon-button'       => array( 'text' => 'label' ),
+		'designsetgo/modal-trigger'     => array( 'text' => 'label' ),
+		'designsetgo/table-of-contents' => array( 'titleText' => 'plain' ),
+		'designsetgo/timeline-item'     => array(
+			'date'  => 'inline',
+			'title' => 'inline',
+		),
+	);
+
+	/**
+	 * The sanitization policy for one attribute, or '' when it has none.
+	 *
+	 * @param string $key        Attribute key.
+	 * @param string $block_name Block the attribute belongs to; empty when unknown.
+	 * @return string One of 'inline', 'label', 'plain', or '' when unlisted.
+	 */
+	public static function rich_text_policy( string $key, string $block_name ): string {
+		if ( '' === $block_name ) {
+			return '';
+		}
+
+		return (string) ( self::RICH_TEXT_ATTRIBUTES[ $block_name ][ $key ] ?? '' );
+	}
+
+	/**
+	 * Every block with a declared rich-text policy.
+	 *
+	 * @return array<string, array<string, string>>
+	 */
+	public static function rich_text_policies(): array {
+		return self::RICH_TEXT_ATTRIBUTES;
+	}
+
+	/**
 	 * Update block attributes by block name or client ID.
 	 *
 	 * @param int                  $post_id Post ID.
@@ -38,7 +134,7 @@ class Block_Configurator {
 		$post = get_post( $post_id );
 		if ( ! $post ) {
 			return new WP_Error(
-				'invalid_post',
+				'designsetgo_invalid_post',
 				__( 'Post not found.', 'designsetgo' ),
 				array( 'status' => 404 )
 			);
@@ -47,7 +143,7 @@ class Block_Configurator {
 		// Check permissions.
 		if ( ! current_user_can( 'edit_post', $post_id ) ) {
 			return new WP_Error(
-				'permission_denied',
+				'designsetgo_permission_denied',
 				__( 'You do not have permission to edit this post.', 'designsetgo' ),
 				array( 'status' => 403 )
 			);
@@ -95,7 +191,7 @@ class Block_Configurator {
 
 		if ( 0 === $updated_count ) {
 			return new WP_Error(
-				'block_not_found',
+				'designsetgo_block_not_found',
 				__( 'No matching blocks found to update.', 'designsetgo' ),
 				array( 'status' => 404 )
 			);
@@ -210,13 +306,39 @@ class Block_Configurator {
 	 * Sanitize configuration attributes.
 	 *
 	 * @param array<string, mixed> $attributes Attributes to sanitize.
+	 * @param string               $block_name Optional. Block the attributes belong to. Enables
+	 *                                         block-specific button label keys (see
+	 *                                         BUTTON_LABEL_ATTRIBUTES); omit when unknown.
 	 * @return array<string, mixed> Sanitized attributes.
 	 */
-	public static function sanitize_attributes( array $attributes ): array {
+	public static function sanitize_attributes( array $attributes, string $block_name = '' ): array {
 		$sanitized = array();
 
 		foreach ( $attributes as $key => $value ) {
 			if ( is_string( $value ) ) {
+				// RichText content is HTML. Preserve safe inline markup and explicit
+				// breaks without decoding escaped text into executable markup.
+				// A declared per-block policy wins over the generic key list,
+				// because the same key is rich on one block and plain on
+				// another.
+				$policy = self::rich_text_policy( (string) $key, $block_name );
+
+				if ( 'label' === $policy || self::is_button_label_attribute( (string) $key, $block_name ) ) {
+					$sanitized[ $key ] = self::sanitize_button_label( $value );
+					continue;
+				}
+				if ( 'inline' === $policy ) {
+					$sanitized[ $key ] = self::sanitize_inline_text( $value );
+					continue;
+				}
+				// `content`, `caption` and `citation` stay generic: they are
+				// core's own rich-text keys (paragraph, image, quote) and reach
+				// this code for blocks outside the DesignSetGo namespace, which
+				// the per-block table deliberately does not cover.
+				if ( '' === $policy && self::is_inline_text_attribute( (string) $key ) ) {
+					$sanitized[ $key ] = self::sanitize_inline_text( $value );
+					continue;
+				}
 				// Decode HTML entities BEFORE stripping tags to catch encoded attacks.
 				// e.g., &lt;script&gt; becomes <script> which can then be stripped.
 				// Decode twice to defend against double-encoding attacks.
@@ -240,9 +362,13 @@ class Block_Configurator {
 					// defense-in-depth, not dead code.
 					$sanitized[ $key ] = sanitize_textarea_field( $decoded );
 				} else {
-					$sanitized[ $key ] = sanitize_text_field( $decoded );
+					$clean = sanitize_text_field( $decoded );
+
+					$sanitized[ $key ] = $clean;
 				}
 			} elseif ( is_array( $value ) ) {
+				// Nested values are not top-level block attributes, so the
+				// block-specific rich-text keys do not apply to them.
 				$sanitized[ $key ] = self::sanitize_attributes( $value );
 			} elseif ( is_bool( $value ) || is_int( $value ) || is_float( $value ) || is_null( $value ) ) {
 				$sanitized[ $key ] = $value;
@@ -250,6 +376,118 @@ class Block_Configurator {
 		}
 
 		return $sanitized;
+	}
+
+	/**
+	 * Sanitize an inline rich-text value.
+	 *
+	 * The allow-list mirrors what RichText formats emit and what Block_Inserter's
+	 * downstream wp_kses_post() keeps, so staged markup is not altered a second
+	 * time: links keep class, id, target, aria-* and data-* hooks that page CSS
+	 * and scripts target. `style` and event handlers are never allowed, and
+	 * wp_kses() filters href through wp_allowed_protocols(), which excludes
+	 * `javascript:` and `data:`.
+	 *
+	 * @param string $value Raw rich-text HTML.
+	 * @return string Sanitized HTML.
+	 */
+	private static function sanitize_inline_text( string $value ): string {
+		$hooks = array(
+			'class'  => true,
+			'id'     => true,
+			'data-*' => true,
+		);
+
+		$allowed = array_fill_keys( array( 'br', 'b', 'i', 's', 'sub', 'sup' ), array() );
+		foreach ( array( 'em', 'strong', 'mark', 'code' ) as $tag ) {
+			$allowed[ $tag ] = array( 'class' => true );
+		}
+		$allowed['span'] = $hooks + array( 'aria-hidden' => true );
+		$allowed['a']    = $hooks + array(
+			'href'             => true,
+			'title'            => true,
+			'rel'              => true,
+			'target'           => true,
+			'aria-label'       => true,
+			'aria-current'     => true,
+			'aria-describedby' => true,
+		);
+
+		$clean = wp_kses( wp_check_invalid_utf8( $value ), $allowed );
+		$clean = self::finalize_inline_markup( $clean );
+
+		return (string) preg_replace( '/^\s+|\s+$/u', ' ', $clean );
+	}
+
+	/**
+	 * Sanitize a button label (icon-button / modal-trigger `text`).
+	 *
+	 * The editor RichText for these labels allows only core/bold and core/italic
+	 * (plus Shift+Enter line breaks), and the label renders inside an <a> or
+	 * <button>. A nested link would be re-parented by the HTML parser, so the
+	 * `source: html` attribute would no longer match save() and the block would
+	 * be invalid. Tags carry no attributes, and edge whitespace is trimmed as
+	 * sanitize_text_field() did before labels kept markup.
+	 *
+	 * @param string $value Raw label HTML.
+	 * @return string Sanitized label HTML.
+	 */
+	private static function sanitize_button_label( string $value ): string {
+		$allowed = array_fill_keys( array( 'strong', 'em', 'b', 'i', 'br' ), array() );
+		$clean   = wp_kses( wp_check_invalid_utf8( $value ), $allowed );
+
+		return (string) preg_replace( '/^\s+|\s+$/u', '', $clean );
+	}
+
+	/**
+	 * Remove Interactivity API directives and add `noopener` to new-tab links.
+	 *
+	 * The kses `data-*` wildcard also admits `data-wp-*` directives, which the
+	 * Interactivity runtime hydrates on any page that loads it: `bind--href`
+	 * can assign an unsanitized URL and `bind--style` sidesteps the no-style
+	 * rule. Generated inline content never needs them, so every attribute with
+	 * that prefix is dropped; other `data-*` hooks (including plain `data-wp`)
+	 * are kept.
+	 *
+	 * The rel step matches the editor's link format, which adds rel="noopener"
+	 * when "Open in new tab" is chosen. Core's server-side equivalent,
+	 * wp_targeted_link_rel(), is deprecated since 6.7, so it is not called here.
+	 * Existing rel values are kept; noopener is appended only when missing.
+	 *
+	 * @param string $html Sanitized inline HTML.
+	 * @return string Finalized HTML.
+	 */
+	private static function finalize_inline_markup( string $html ): string {
+		if ( false === stripos( $html, 'target' ) && false === stripos( $html, 'data-wp-' ) ) {
+			return $html;
+		}
+
+		$processor = new \WP_HTML_Tag_Processor( $html );
+		while ( $processor->next_tag() ) {
+			foreach ( (array) $processor->get_attribute_names_with_prefix( 'data-wp-' ) as $directive ) {
+				$processor->remove_attribute( $directive );
+			}
+
+			if ( 'A' !== $processor->get_tag() ) {
+				continue;
+			}
+
+			$target = $processor->get_attribute( 'target' );
+			if ( ! is_string( $target ) || '_blank' !== strtolower( $target ) ) {
+				continue;
+			}
+
+			$rel    = $processor->get_attribute( 'rel' );
+			$tokens = is_string( $rel ) ? (array) preg_split( '/\s+/', trim( $rel ), -1, PREG_SPLIT_NO_EMPTY ) : array();
+			if ( in_array( 'noopener', array_map( 'strtolower', $tokens ), true ) ) {
+				continue;
+			}
+
+			$tokens[] = 'noopener';
+			$processor->set_attribute( 'rel', implode( ' ', $tokens ) );
+		}
+
+		return $processor->get_updated_html();
 	}
 
 	/**
@@ -300,6 +538,39 @@ class Block_Configurator {
 		);
 
 		return in_array( $key, $multiline_attrs, true );
+	}
+
+	/**
+	 * Whether an attribute holds inline rich text.
+	 *
+	 * These keep safe inline markup and their edge whitespace instead of going
+	 * through the strip-tags branch. Every attribute that Block_Inserter later
+	 * emits with wp_kses_post() belongs here: sanitize_attributes() runs first
+	 * on every real ability entry point, so an omission strips the formatting
+	 * before markup is generated and leaves the kses call downstream as dead
+	 * code. `caption` is core/image's, `citation` is core/quote's.
+	 *
+	 * Keys that are rich text on some blocks and plain text on others (such as
+	 * `text`) are handled per block by is_button_label_attribute().
+	 *
+	 * @param string $key Attribute key.
+	 * @return bool
+	 */
+	private static function is_inline_text_attribute( string $key ): bool {
+		return in_array( $key, array( 'content', 'caption', 'citation' ), true );
+	}
+
+	/**
+	 * Whether an attribute is a rich-text button label on the given block.
+	 *
+	 * @param string $key        Attribute key.
+	 * @param string $block_name Block the attribute belongs to; empty when unknown.
+	 * @return bool
+	 */
+	private static function is_button_label_attribute( string $key, string $block_name ): bool {
+		return '' !== $block_name
+			&& isset( self::BUTTON_LABEL_ATTRIBUTES[ $block_name ] )
+			&& in_array( $key, self::BUTTON_LABEL_ATTRIBUTES[ $block_name ], true );
 	}
 
 	/**
@@ -397,7 +668,7 @@ class Block_Configurator {
 		$post = get_post( $post_id );
 		if ( ! $post ) {
 			return new WP_Error(
-				'invalid_post',
+				'designsetgo_invalid_post',
 				__( 'Post not found.', 'designsetgo' ),
 				array( 'status' => 404 )
 			);
@@ -406,7 +677,7 @@ class Block_Configurator {
 		// Check permissions.
 		if ( ! current_user_can( 'edit_post', $post_id ) ) {
 			return new WP_Error(
-				'permission_denied',
+				'designsetgo_permission_denied',
 				__( 'You do not have permission to edit this post.', 'designsetgo' ),
 				array( 'status' => 403 )
 			);
@@ -436,7 +707,7 @@ class Block_Configurator {
 		if ( ! $updated ) {
 			if ( ! empty( $matched_name ) && '' !== $expected_block_name && $matched_name !== $expected_block_name ) {
 				return new WP_Error(
-					'block_name_mismatch',
+					'designsetgo_block_name_mismatch',
 					sprintf(
 						/* translators: 1: expected block name, 2: actual block name, 3: block index */
 						__( 'Expected block "%1$s" at index %3$d, but found "%2$s".', 'designsetgo' ),
@@ -449,7 +720,7 @@ class Block_Configurator {
 			}
 
 			return new WP_Error(
-				'block_not_found',
+				'designsetgo_block_not_found',
 				sprintf(
 					/* translators: %d: block index */
 					__( 'No block found at index %d.', 'designsetgo' ),
@@ -560,14 +831,15 @@ class Block_Configurator {
 	 * @param array<string, mixed>             $attributes         Block attributes.
 	 * @param array<int, array<string, mixed>> $inner_blocks       Inner blocks of the new block.
 	 * @param int                              $position           Position within parent's inner blocks (-1 = append).
+	 * @param string|null                      $parent_block_path  Tree path of the parent; takes precedence over the index.
 	 * @return array<string, mixed>|WP_Error Success data or error.
 	 */
-	public static function insert_inner_block( int $post_id, int $parent_block_index, string $block_name, array $attributes = array(), array $inner_blocks = array(), int $position = -1 ) {
+	public static function insert_inner_block( int $post_id, int $parent_block_index, string $block_name, array $attributes = array(), array $inner_blocks = array(), int $position = -1, ?string $parent_block_path = null ) {
 		// Validate post.
 		$post = get_post( $post_id );
 		if ( ! $post ) {
 			return new WP_Error(
-				'invalid_post',
+				'designsetgo_invalid_post',
 				__( 'Post not found.', 'designsetgo' ),
 				array( 'status' => 404 )
 			);
@@ -576,7 +848,7 @@ class Block_Configurator {
 		// Check permissions.
 		if ( ! current_user_can( 'edit_post', $post_id ) ) {
 			return new WP_Error(
-				'permission_denied',
+				'designsetgo_permission_denied',
 				__( 'You do not have permission to edit this post.', 'designsetgo' ),
 				array( 'status' => 403 )
 			);
@@ -586,7 +858,7 @@ class Block_Configurator {
 		$block_registry = \WP_Block_Type_Registry::get_instance();
 		if ( ! $block_registry->get_registered( $block_name ) ) {
 			return new WP_Error(
-				'invalid_input',
+				'designsetgo_invalid_input',
 				sprintf(
 					/* translators: %s: block name */
 					__( 'Block type "%s" is not registered.', 'designsetgo' ),
@@ -604,6 +876,32 @@ class Block_Configurator {
 		// Parse existing blocks.
 		$blocks = parse_blocks( $post->post_content );
 
+		// A tree path takes precedence over the flat index when both are given:
+		// it is the addressing that survives concurrent inserts.
+		if ( null !== $parent_block_path && '' !== $parent_block_path ) {
+			$resolved = self::resolve_block_path( $blocks, $parent_block_path );
+
+			if ( null === $resolved ) {
+				return new WP_Error(
+					'designsetgo_block_not_found',
+					sprintf(
+						/* translators: %s: block path */
+						__( 'No parent block found at path %s. Call designsetgo/get-post-blocks to read current paths.', 'designsetgo' ),
+						$parent_block_path
+					),
+					array( 'status' => 404 )
+				);
+			}
+
+			$parent_block_index = $resolved;
+		} else {
+			$parent_block_path = self::path_for_block_index( $blocks, $parent_block_index );
+		}
+
+		$child_ordinal = null === $parent_block_path
+			? null
+			: self::count_children_at_path( $blocks, $parent_block_path );
+
 		// Find and update the parent block.
 		$counter = 0;
 		$found   = false;
@@ -619,13 +917,32 @@ class Block_Configurator {
 
 		if ( ! $found ) {
 			return new WP_Error(
-				'block_not_found',
+				'designsetgo_block_not_found',
 				sprintf(
 					/* translators: %d: block index */
 					__( 'No parent block found at index %d.', 'designsetgo' ),
 					$parent_block_index
 				),
 				array( 'status' => 404 )
+			);
+		}
+
+		// Refuse to persist a tree whose children would render outside their
+		// parents. Comparing serialized strings cannot catch this - the broken
+		// shape round-trips cleanly - so the parsed tree is inspected directly.
+		$problems = Block_Inserter::validate_block_tree( $blocks );
+		if ( ! empty( $problems ) ) {
+			return new WP_Error(
+				'designsetgo_invalid_block_structure',
+				sprintf(
+					/* translators: %s: semicolon-separated list of structural problems */
+					__( 'Refusing to save: the resulting block structure would be invalid. %s', 'designsetgo' ),
+					implode( '; ', $problems )
+				),
+				array(
+					'status'   => 500,
+					'problems' => $problems,
+				)
 			);
 		}
 
@@ -649,14 +966,173 @@ class Block_Configurator {
 			return $result;
 		}
 
+		if ( null !== $child_ordinal && -1 !== $position && $position < $child_ordinal ) {
+			$child_ordinal = $position;
+		}
+
 		return array(
 			'success'            => true,
 			'post_id'            => $post->ID,
 			'parent_block_index' => $parent_block_index,
+			'parent_block_path'  => $parent_block_path,
+			// Returned so a caller can address the block it just created
+			// without re-reading the document and re-deriving indexes.
+			'block_path'         => null === $child_ordinal || null === $parent_block_path
+				? null
+				: $parent_block_path . '.' . $child_ordinal,
 			'block_name'         => $block_name,
 			'position'           => $position,
 			'note'               => __( 'Block inserted as child. Open the post in the WordPress editor to validate and save.', 'designsetgo' ),
 		);
+	}
+
+	/**
+	 * Map every block's tree path to its document-order index.
+	 *
+	 * A tree path ("2.1.0") names a block by its position within each ancestor,
+	 * counting only real blocks so it lines up with what get-post-blocks
+	 * reports. The flat document-order index shifts whenever anything is
+	 * inserted earlier in the document, which makes a sequence of writes
+	 * planned from one read land in the wrong places; a path only moves if a
+	 * sibling *of one of its own ancestors* is added before it.
+	 *
+	 * @param array<int, array<string, mixed>> $blocks  Parsed blocks.
+	 * @param string                           $prefix  Internal: parent path.
+	 * @param int                              $counter Internal: document-order counter.
+	 * @return array<string, int> Map of path => document-order index.
+	 */
+	public static function map_block_paths( array $blocks, string $prefix = '', int &$counter = 0 ): array {
+		$map     = array();
+		$ordinal = 0;
+
+		foreach ( $blocks as $block ) {
+			if ( empty( $block['blockName'] ) ) {
+				continue;
+			}
+
+			$path = '' === $prefix ? (string) $ordinal : $prefix . '.' . $ordinal;
+			++$ordinal;
+
+			$map[ $path ] = $counter;
+			++$counter;
+
+			if ( ! empty( $block['innerBlocks'] ) ) {
+				$map = array_merge( $map, self::map_block_paths( $block['innerBlocks'], $path, $counter ) );
+			}
+		}
+
+		return $map;
+	}
+
+	/**
+	 * Resolve a tree path to a document-order index.
+	 *
+	 * @param array<int, array<string, mixed>> $blocks Parsed blocks.
+	 * @param string                           $path   Tree path, e.g. "0.1".
+	 * @return int|null Document-order index, or null when the path does not exist.
+	 */
+	public static function resolve_block_path( array $blocks, string $path ): ?int {
+		$map = self::map_block_paths( $blocks );
+
+		return $map[ $path ] ?? null;
+	}
+
+	/**
+	 * Find the tree path of a document-order index.
+	 *
+	 * @param array<int, array<string, mixed>> $blocks Parsed blocks.
+	 * @param int                              $index  Document-order index.
+	 * @return string|null Tree path, or null when the index does not exist.
+	 */
+	public static function path_for_block_index( array $blocks, int $index ): ?string {
+		$path = array_search( $index, self::map_block_paths( $blocks ), true );
+
+		return false === $path ? null : (string) $path;
+	}
+
+	/**
+	 * Count a block's real children at a given tree path.
+	 *
+	 * @param array<int, array<string, mixed>> $blocks Parsed blocks.
+	 * @param string                           $path   Tree path.
+	 * @return int Number of inner blocks.
+	 */
+	public static function count_children_at_path( array $blocks, string $path ): int {
+		$current = $blocks;
+
+		foreach ( explode( '.', $path ) as $segment ) {
+			$ordinal = 0;
+			$matched = null;
+
+			foreach ( $current as $block ) {
+				if ( empty( $block['blockName'] ) ) {
+					continue;
+				}
+				if ( (string) $ordinal === $segment ) {
+					$matched = $block;
+					break;
+				}
+				++$ordinal;
+			}
+
+			if ( null === $matched ) {
+				return 0;
+			}
+
+			$current = $matched['innerBlocks'] ?? array();
+		}
+
+		return count(
+			array_filter(
+				$current,
+				static function ( $block ) {
+					return ! empty( $block['blockName'] );
+				}
+			)
+		);
+	}
+
+	/**
+	 * Split a childless block's single wrapper string into opening and closing.
+	 *
+	 * Returns the innerContent unchanged when the block already holds children
+	 * (its entries are split) or when no split point can be established.
+	 *
+	 * @param array<string, mixed> $block         Parsed parent block.
+	 * @param array<int, mixed>    $inner_content The block's innerContent.
+	 * @return array<int, mixed> innerContent with the wrapper split where possible.
+	 */
+	public static function split_childless_wrapper( array $block, array $inner_content ): array {
+		if ( 1 !== count( $inner_content ) || ! is_string( $inner_content[0] ) ) {
+			return $inner_content;
+		}
+
+		$html = $inner_content[0];
+		if ( '' === trim( $html ) ) {
+			return $inner_content;
+		}
+
+		// Preferred: regenerate the wrapper from the block's own name and
+		// attributes and confirm it reproduces the stored string exactly.
+		$block_name = (string) ( $block['blockName'] ?? '' );
+		if ( 0 === strpos( $block_name, 'designsetgo/' ) ) {
+			$wrapper = Block_Inserter::generate_designsetgo_wrapper_html( $block_name, $block['attrs'] ?? array() );
+
+			if ( ! empty( $wrapper ) && $wrapper['opening'] . $wrapper['closing'] === $html ) {
+				return array( $wrapper['opening'], $wrapper['closing'] );
+			}
+		}
+
+		// Fallback for markup this class did not generate: split at the first
+		// point where an opening tag is immediately followed by a closing tag.
+		// The lazy first group stops at the innermost empty container, which is
+		// where a child belongs; a greedy one would stop at the outermost and
+		// place the child as a sibling of the inner wrapper instead.
+		if ( preg_match( '/^(.*?>)(<\/[a-zA-Z][a-zA-Z0-9-]*>.*)$/s', $html, $matches ) ) {
+			return array( $matches[1], $matches[2] );
+		}
+
+		return $inner_content;
 	}
 
 	/**
@@ -681,6 +1157,15 @@ class Block_Configurator {
 					// Found the parent block - insert the new block as a child.
 					$inner_blocks  = $block['innerBlocks'] ?? array();
 					$inner_content = $block['innerContent'] ?? array();
+
+					// A block that has never held a child stores its whole
+					// wrapper as ONE innerContent string, because serializing
+					// and reparsing merges the opening and closing HTML back
+					// together. Splitting it first is what makes the child land
+					// inside the wrapper; without this the placeholder goes in
+					// front of the entire string and the child is emitted
+					// before its parent's opening tag, leaving the parent empty.
+					$inner_content = self::split_childless_wrapper( $block, $inner_content );
 
 					if ( -1 === $position || $position >= count( $inner_blocks ) ) {
 						// Append to end.

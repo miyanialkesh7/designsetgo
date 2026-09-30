@@ -4,13 +4,34 @@
  * Finds all icons with data-icon-name attributes and injects
  * the appropriate SVG markup from the global icon library.
  *
- * Icons are provided by PHP via wp_localize_script to avoid
- * bundling the 51KB icon library into every block's JS bundle.
+ * PHP prints only the icons the page rendered as `window.dsgoIcons`
+ * (name → SVG, '' for unknown names). Icons that arrive later — Query
+ * "load more", soft navigation — are fetched from the icons REST route.
  *
  * @since 1.2.0
  */
 
 /* global DOMParser, MutationObserver, Node, requestAnimationFrame, cancelAnimationFrame */
+
+import { createIconRestLoader } from './icon-rest-loader';
+
+const fetchMissingIcons = createIconRestLoader(() => initIconInjection());
+
+/**
+ * Normalize an icon name the same way PHP's designsetgo_sanitize_icon_slug()
+ * does, so lookups match the keys the server sends.
+ *
+ * @param {string} name Raw data-icon-name value.
+ * @return {string} Normalized icon name.
+ */
+function normalizeIconName(name) {
+	return typeof name === 'string'
+		? name
+				.trim()
+				.toLowerCase()
+				.replace(/[^a-z0-9-]/g, '')
+		: '';
+}
 
 /**
  * Initialize icon injection on page load or for specific container.
@@ -18,10 +39,15 @@
  * @param {HTMLElement} container - Optional container to search within
  */
 function initIconInjection(container = document) {
-	// Check if icon library is available (provided by PHP)
-	if (typeof window.dsgoIcons === 'undefined') {
-		return;
+	if (
+		typeof window.dsgoIcons !== 'object' ||
+		window.dsgoIcons === null ||
+		Array.isArray(window.dsgoIcons)
+	) {
+		window.dsgoIcons = {};
 	}
+
+	const missingIcons = new Set();
 
 	// Find all icon placeholders
 	const iconPlaceholders = container.querySelectorAll(
@@ -39,11 +65,7 @@ function initIconInjection(container = document) {
 			return;
 		}
 
-		const rawIconName = placeholder.dataset.iconName;
-		const normalizedIconName =
-			typeof rawIconName === 'string'
-				? rawIconName.trim().toLowerCase()
-				: '';
+		const iconName = normalizeIconName(placeholder.dataset.iconName);
 
 		// When a block leaves the style unset it inherits the theme default
 		// (settings.custom.designsetgo.icon.defaultStyle), localized as
@@ -69,16 +91,17 @@ function initIconInjection(container = document) {
 			inheritedFrom?.dataset.dsgoIconStrokeWidth ||
 			'1.5';
 
-		// Resolve alias to canonical name if needed
-		const iconName =
-			normalizedIconName &&
-			!window.dsgoIcons[normalizedIconName] &&
-			typeof window.dsgoIconAliases !== 'undefined' &&
-			window.dsgoIconAliases[normalizedIconName]
-				? window.dsgoIconAliases[normalizedIconName]
-				: normalizedIconName;
+		// Aliases are resolved server-side, so the name is the key as written.
+		if (!iconName) {
+			return;
+		}
 
-		if (!iconName || !window.dsgoIcons[iconName]) {
+		if (!Object.prototype.hasOwnProperty.call(window.dsgoIcons, iconName)) {
+			missingIcons.add(iconName);
+			return;
+		}
+
+		if (!window.dsgoIcons[iconName]) {
 			return;
 		}
 
@@ -128,6 +151,10 @@ function initIconInjection(container = document) {
 			console.error(`Failed to inject icon "${iconName}":`, error);
 		}
 	});
+
+	if (missingIcons.size > 0) {
+		fetchMissingIcons(Array.from(missingIcons));
+	}
 }
 
 // Expose globally for dynamic content

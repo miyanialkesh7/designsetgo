@@ -2,9 +2,9 @@
 /**
  * Tests for the pagination block's upstream contracts:
  *  1. State registry is populated correctly after a post query.
- *  2. JSON blobs (data-dsgo-attrs / data-dsgo-inner) are emitted by the
- *     container wrapper when a query ID is present.
- *  3. JSON blobs are omitted when the query ID is empty.
+ *  2. A signed refresh source is emitted by the container wrapper when a
+ *     query ID is present and the caller asks for one.
+ *  3. The source is omitted when the query ID is empty.
  *
  * @group query-block
  */
@@ -52,14 +52,14 @@ class DesignSetGo_Query_Pagination_Render_Test extends WP_UnitTestCase {
 	}
 
 	/**
-	 * When a query ID is present the container HTML should include the two
-	 * JSON blob script elements that load-more uses to re-send the block
-	 * attributes and inner-blocks template to the REST endpoint.
+	 * When a query ID is present the container HTML should include the signed
+	 * refresh source that load-more and filters send back to the REST endpoint.
 	 *
 	 * @since 2.1.0
 	 */
-	public function test_container_emits_json_attrs_blob_when_query_id_present() {
+	public function test_container_emits_signed_refresh_source_when_query_id_present() {
 		self::factory()->post->create_many( 2, array( 'post_status' => 'publish' ) );
+		$source_post_id = self::factory()->post->create( array( 'post_status' => 'publish' ) );
 		$this->load_helpers();
 
 		// v2.6: blobs live on the outer .dsgo-query-region wrapper emitted by
@@ -71,9 +71,10 @@ class DesignSetGo_Query_Pagination_Render_Test extends WP_UnitTestCase {
 				'perPage'  => 5,
 			),
 			array(
-				'query_id'   => 'blobs',
-				'page'       => 1,
-				'inner_html' => '<!-- wp:paragraph --><p>x</p><!-- /wp:paragraph -->',
+				'query_id'               => 'blobs',
+				'page'                   => 1,
+				'refresh_source_post_id' => $source_post_id,
+				'inner_html'             => '<!-- wp:paragraph --><p>x</p><!-- /wp:paragraph -->',
 			)
 		);
 
@@ -82,15 +83,15 @@ class DesignSetGo_Query_Pagination_Render_Test extends WP_UnitTestCase {
 			$result['html'],
 			'Result HTML must include the blob wrapper (data-dsgo-blobs-for) when query_id is set.'
 		);
-		$this->assertStringContainsString(
+		$this->assertMatchesRegularExpression(
+			'#data-dsgo-refresh-source="[A-Za-z0-9+/=]+" data-dsgo-signature="[a-f0-9]{64}"#',
+			$result['html'],
+			'Result HTML must include the signed refresh source when query_id is set.'
+		);
+		$this->assertStringNotContainsString(
 			'data-dsgo-attrs',
 			$result['html'],
-			'Result HTML must include the data-dsgo-attrs JSON blob when query_id is set.'
-		);
-		$this->assertStringContainsString(
-			'data-dsgo-inner',
-			$result['html'],
-			'Result HTML must include the data-dsgo-inner JSON blob when query_id is set.'
+			'Result HTML must not carry unsigned query attributes.'
 		);
 	}
 
@@ -118,14 +119,9 @@ class DesignSetGo_Query_Pagination_Render_Test extends WP_UnitTestCase {
 		);
 
 		$this->assertStringNotContainsString(
-			'data-dsgo-attrs',
+			'data-dsgo-refresh-source',
 			$result['html'],
-			'Container HTML must NOT include data-dsgo-attrs when query_id is empty.'
-		);
-		$this->assertStringNotContainsString(
-			'data-dsgo-inner',
-			$result['html'],
-			'Container HTML must NOT include data-dsgo-inner when query_id is empty.'
+			'Container HTML must not include a refresh source when query_id is empty.'
 		);
 	}
 }

@@ -1,15 +1,17 @@
 # Dynamic Query Block — Developer Guide
 
-The `designsetgo/query` block is a server-rendered, filterable post/user/term loop block. It replaces hand-rolled PHP loops with a fully native Gutenberg experience: choose a data source, drop in inner blocks to define the per-item template, then publish. The block family ships four registered blocks and six ready-made variations.
+The `designsetgo/query` block is a server-rendered, filterable post/user/term loop block. It replaces hand-rolled PHP loops with a fully native Gutenberg experience: choose a data source, drop in inner blocks to define the per-item template, then publish. The block family ships six registered blocks (see below) and six ready-made `query-filter` variations.
 
 **Block family**
 
 | Block name | Role |
 |---|---|
 | `designsetgo/query` | Container — owns the query, renders the list |
-| `designsetgo/query-pagination` | Numbered links or load-more button |
+| `designsetgo/query-results` | Default item host — grid/list renderer for the per-item template |
+| `designsetgo/query-pagination` | Numbered links, load-more, or infinite-scroll |
 | `designsetgo/query-filter` | Filter controls (6 variations) |
 | `designsetgo/query-no-results` | Fallback shown when a query returns zero items |
+| `designsetgo/query-group-header` | Renders once per group when the container's `groupBy` attribute is set |
 
 ---
 
@@ -64,9 +66,9 @@ designsetgo/query-no-results  →  usesContext: ["designsetgo/queryId"]
 
 Siblings use `queryId` to stamp their output HTML with `data-dsgo-query-id` so the Interactivity API store knows which container to refresh.
 
-**When to set it manually:** if you need two queries on one page that should share a filter (unusual), set both blocks to the same `queryId`. Otherwise leave it auto-generated.
+**Keep it unique.** The editor regenerates a `queryId` that duplicates another Query's on the same page, and URL params are scoped by it — see "Params are scoped per Query" below. To make one filter drive every Query on a page, use the `designsetgo_query_scope_params` filter, not a shared id.
 
-**Frontend data contract:** the block's outer wrapper carries `data-dsgo-query-id="{queryId}"`. A hidden sibling `<div data-dsgo-blobs-for="{queryId}">` holds two `<script>` tags with the serialized `attributes` and `innerBlocks` JSON blobs; the IAPI load-more and filter actions read them to reconstruct REST request payloads without re-parsing the editor HTML.
+**Frontend data contract:** the block's outer wrapper carries `data-dsgo-query-id="{queryId}"`. A hidden `<div data-dsgo-blobs-for="{queryId}">` inside the region carries the query's **signed refresh source**: `data-dsgo-refresh-source` (base64 JSON of the attributes, serialized inner blocks, and the post whose content holds the query) and `data-dsgo-signature` (an HMAC keyed to the site's `AUTH_SALT`). The IAPI load-more and filter actions send the pair back verbatim; the REST route renders only a definition whose signature verifies. It's base64 in an attribute, not JSON in a `<script>`, because it passes through `the_content`, and filters there (`capital_P_dangit()`, for one) rewrite script text — which would break the signature.
 
 ---
 
@@ -192,6 +194,59 @@ The `key` arg is passed through `sanitize_text_field()`. Note that `sanitize_key
 
 In the block editor, open the bound block's toolbar → **Bind** → pick **Post meta (DesignSetGo)** or **ACF Field (DesignSetGo)** from the source list, then enter the meta key. The editor shows a placeholder; the value renders on the frontend inside the query loop.
 
+### WooCommerce sources
+
+Registered only when WooCommerce is active. They take **no `key` arg** — each addresses one product field.
+
+| Source | Returns | Notes |
+|---|---|---|
+| `designsetgo/woo-price-html` | HTML | Woo's own `get_price_html()` — correct for variable-product ranges, tax suffixes, and sale `<del>`/`<ins>` |
+| `designsetgo/woo-price` | Number | Raw current price, e.g. `25.00`. **Variable products report the minimum**, not the range |
+| `designsetgo/woo-regular-price` | Number | Raw pre-sale price |
+| `designsetgo/woo-discount-percent` | Number | Whole number, e.g. `38`. `null` when not on sale |
+| `designsetgo/woo-stock-quantity` | Number | Integer. `null` when the product doesn't manage stock — which is not the same as `0` |
+| `designsetgo/woo-average-rating` | Number | `null` when the product has no reviews, rather than a misleading `0.00` |
+
+**Prefer WooCommerce's own blocks for plain display.** `woocommerce/product-price`, `product-sku`, `product-rating`, `product-image`, `product-stock-indicator`, and `product-button` all work inside a `designsetgo/query` product loop already — they read the `postId` context the loop supplies. Reach for these sources when you need something Woo has no block for: a raw number for a style binding, or product data inside a *DesignSetGo* block.
+
+#### Recipe — stock bar
+
+The main reason the raw scalars exist. No WooCommerce block exposes a numeric stock value, so nothing else can drive a progress bar:
+
+```html
+<!-- wp:designsetgo/progress-bar {"dsgoStyleBinding":{"--dsgo-progress":{"source":"designsetgo/woo-stock-quantity"}}} /-->
+```
+
+Style bindings resolve any registered `designsetgo/*` source, so the same pattern works for `woo-discount-percent` or `woo-average-rating`.
+
+### Product queries
+
+Set `postType` to `product`. Four Woo-only attributes apply, and they only take effect when WooCommerce is active:
+
+| Attribute | Default | Effect |
+|---|---|---|
+| `wooCatalogVisibility` | `true` | Excludes `exclude-from-catalog` products, plus `outofstock` when the store's "hide out of stock items" option is on |
+| `wooFeatured` | `false` | Only featured products |
+| `wooOnSale` | `false` | Only products currently on sale (intersects `post__in`, so it composes with the manual and relationship sources) |
+| `wooStockStatus` | `[]` | `_stock_status` IN the given values |
+
+**Leave `wooCatalogVisibility` on unless you mean it.** A plain `WP_Query` with `post_type=product` is *not* a Woo catalog query — it ignores the `product_visibility` taxonomy, so hidden and excluded products leak into the loop.
+
+#### Recipe — filter a DSGo query with WooCommerce's own filter blocks
+
+You do **not** need a DSGo filter for products. Drop `woocommerce/product-filters` (with its price / attribute / rating / status children) anywhere on the page, and `designsetgo/query` reads the URL params they emit:
+
+| Param | Source | Becomes |
+|---|---|---|
+| `min_price` / `max_price` | `product-filter-price` | `_price` meta query, matching Woo's own semantics |
+| `filter_stock_status` | `product-filter-status` | `_stock_status` meta query |
+| `rating_filter` | `product-filter-rating` | `product_visibility` `rated-N` terms |
+| `filter_<attr>`, `query_type_<attr>` | `product-filter-attribute` | `pa_<attr>` taxonomy; `and` switches IN → AND |
+
+Woo strips the `pa_` prefix in URLs, so `pa_color` arrives as `filter_color`. DSGo maps it back. A `filter_<name>` that *is* already a real taxonomy is left to the generic taxonomy handler instead, so the two never double-apply.
+
+Woo's filter blocks navigate by URL rather than targeting a `queryId`, which is exactly why this works across the two systems.
+
 ---
 
 ## URL params for filters
@@ -206,6 +261,25 @@ In the block editor, open the bound block's toolbar → **Bind** → pick **Post
 | `filter_<taxonomy>[]` | Posts source | Narrow by multiple term slugs (OR logic by default) |
 
 Only the whitelisted params above are extracted from `$_GET` by `designsetgo_query_extract_params_from_request()`. Extend the whitelist via the `designsetgo_query_url_params` filter if you need custom params.
+
+### Params are scoped per Query
+
+On a page with two or more Queries, filter controls write keys scoped to their own Query — `filter_category__{queryId}`, `q__{queryId}`, `sort__{queryId}` — so using one Query's filters never changes another's results. On a page with one Query they write plain keys (`?q=shoes`), which keeps URLs readable and site-search analytics that look for `q` working.
+
+Every reader follows the same rules — `designsetgo_query_owned_request_params()` in `src/blocks/query/param-scoping.php`, mirrored in the browser by `src/blocks/query/url-scope.js`:
+
+1. A key scoped for this Query wins over the same bare key.
+2. A key scoped for another Query is never read or changed.
+3. A bare key (`?filter_category=news` from a bookmark, menu link, or WooCommerce's filter blocks, which can't know a `queryId`) applies to every Query. Controls seed from it, so ticking another term adds to the bookmarked one.
+4. To clear an inherited bare value for one Query only, that Query writes an **empty** scoped key (`filter_category__{queryId}[]=`), which hides the bare value from it and leaves the other Queries alone. Chips and Reset do this too.
+
+Only the text after the last `__` can be a Query id, and only when it is one: the caller's own id, an id on the current page, or a generated id (`q` + 8 hex from the editor, `q-` + 10 hex from a template import). So a taxonomy like `filter_my__tax` stays an ordinary bare key.
+
+**Pagination:** numbered pagination uses WordPress's `paged` on a one-Query page and `qpage__{queryId}` when there are several, so paging one Query doesn't page the others. A Query reads its own `qpage__{queryId}` first, then `paged` / `page`. Changing a filter sends only that Query back to page 1.
+
+**No-JS forms** carry the rest of the URL (other Queries' keys, `page_id` with plain permalinks) as hidden inputs, and chip and Reset links change only their own Query's keys. With JS, controls, chips and Reset compute the new URL from the live address bar at click time.
+
+**Opting out:** `add_filter( 'designsetgo_query_scope_params', '__return_false' )` makes controls write plain keys on every page, so one filter drives every Query again, as before 2.8.3. Scoped keys already in URLs are still read.
 
 ### query-filter variations
 
@@ -234,8 +308,8 @@ The variation is selected via the `paginationKind` attribute (`numbered` vs `loa
 
 Renders a button. On click the Interactivity API `loadMore` action fires:
 
-1. Reads the blobs (attributes + innerBlocks JSON) from `[data-dsgo-blobs-for]`.
-2. `POST`s to `designsetgo/v1/query/render` with `page = currentPage + 1`.
+1. Reads the signed refresh source from `[data-dsgo-blobs-for]`.
+2. `POST`s it to `designsetgo/v1/query/render` with `page = currentPage + 1`.
 3. Parses the returned HTML and appends `.dsgo-query__item` nodes to the container.
 4. Moves focus to the first newly-appended item (or its first naturally-focusable child).
 5. Hides the button once `nextPage >= totalPages`.
@@ -269,9 +343,9 @@ store( 'designsetgo/query', {
 
 All filter actions call the internal `dsgoQueryRefresh()` generator which:
 
-1. Reads blobs from `[data-dsgo-blobs-for]`.
+1. Reads the signed refresh source from `[data-dsgo-blobs-for]`.
 2. Collects `filter_*`, `q`, `sort` params from the new URL.
-3. `POST`s to `designsetgo/v1/query/render` with `page: 1`.
+3. `POST`s to `designsetgo/v1/query/render` with `page: 1`. If there is no source to send, or the server refuses it (a cached page whose signature predates a salt change, say), it loads the filtered URL instead — first paint reads the same params from `$_GET`.
 4. Replaces the list `innerHTML` with the server response.
 5. Updates the browser URL via `history.replaceState`.
 
@@ -300,17 +374,21 @@ store( 'designsetgo/query', {
 POST /wp-json/designsetgo/v1/query/render
 ```
 
-**Authentication:** requires a logged-in user with the `read` capability + a valid `X-WP-Nonce` header (`wp_rest` action).
+**Authentication:** public. The request carries the signed refresh source the page's first paint embedded, and the route renders only a definition whose signature verifies — it never renders settings the caller supplies. A query placed in a post's content is further limited to people who can see that post (published and not password-protected, or `read_post`). Logged-in users send `X-WP-Nonce` so the route knows who they are; visitors send none, because a stale nonce on a cached page is rejected by core before the route runs.
 
 **Request body (JSON):**
 
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `queryId` | string | yes | The block's queryId attribute |
-| `attributes` | object | yes | Full block attributes object |
+| `source` | string | yes | `data-dsgo-refresh-source` from the region, verbatim |
+| `signature` | string | yes | `data-dsgo-signature` from the region, verbatim |
 | `page` | integer | no (default 1) | Page number to render |
-| `innerBlocks` | string | no | Serialized innerBlocks HTML |
-| `params` | object | no | URL params (`q`, `sort`, `filter_*`) |
+| `params` | object | no | URL params (`q`, `sort`, `filter_*`), keys as collected from the URL, bare or scoped (`filter_category__{queryId}`); see "Params are scoped per Query" above |
+| `currentUrl` | string | no | Page URL, for chip/reset links and the no-JS forms' hidden inputs |
+| `multiQuery` | boolean | no (default false) | Whether the page holds other Queries, so the re-rendered controls and pagination use scoped keys |
+
+The editor preview uses `POST /wp-json/designsetgo/v1/query/render-preview` instead, which takes `attributes` + `innerBlocks` directly, requires `edit_posts` + nonce, only renders post types the user can see or edit, and never emits a signed source.
 
 **Response (JSON):**
 
@@ -704,6 +782,8 @@ A query-capable layout block must:
 
 3. **Join the host registry** via the `designsetgo_query_item_host_block_names` filter (or have DesignSetGo add it to the defaults). The container uses this list to resolve which child carries the per-item template.
 
+4. **Tag its item container** with `data-dsgo-query-results-role="container"` and `data-dsgo-query-id="<queryId>"` on whichever element holds the items — the grid `<ul>` for `query-results`, the track for `slider`, the panels wrapper for `scroll-slides`. `view.js` looks up that pair to append load-more results and to set `aria-busy` during a fetch. A host that omits it renders fine on first paint and then silently does nothing when the reader clicks Load more.
+
 ### How the container behaves
 
 When `designsetgo_query_render_container()` sees a registered layout host child, it:
@@ -770,10 +850,49 @@ export default function TabsEdit({ attributes, setAttributes, clientId, context 
 
 ### Sibling composition
 
-The query container still accepts `designsetgo/query-filter`, `designsetgo/query-pagination`, and `designsetgo/query-no-results` as siblings of the item host — filters and pagination continue to work whether the host is `query-results`, `slider`, or `scroll-slides`. Filter actions rebuild the stash via the IAPI REST endpoint; the layout block then re-initializes on DOM mutation.
+The query container still accepts `designsetgo/query-filter`, `designsetgo/query-pagination`, and `designsetgo/query-no-results` as siblings of the item host — filters and pagination work whether the host is `query-results`, `slider`, or `scroll-slides`.
 
-Recommended pairings:
-- Slider + `paginationKind: 'infinite'` — IntersectionObserver triggers `loadMore` as the last visible slide becomes intersected.
+**Adding a context key takes two edits, not one.** `designsetgo_query_render_container()` builds `$shared_context` by hand and passes it to every child, rather than letting WordPress derive it from `providesContext`. Adding a key to `block.json` alone therefore does nothing on the frontend — the block type advertises it, the editor sees it, and the rendered sibling never receives it. Add it to **both** the `providesContext` map and `$shared_context`. `designsetgo/queryTaxQuery` was added this way; the PHPUnit coverage for it deliberately renders through `do_blocks()` rather than constructing a `WP_Block` with hand-supplied context, because the hand-supplied version passes while the real path is broken.
+
+**Filters scope themselves to their query.** `designsetgo/query-filter` reads `designsetgo/queryTaxQuery` so it never offers a term the enclosing query has excluded — `IN` clauses for the filter's own taxonomy narrow the option list, `NOT IN` removes from it, clauses for other taxonomies are ignored. Counts still come from the filter index, so a query constrained by `metaQuery` or `dateQuery` can still show a count larger than what it returns.
+
+**A filter registers itself on save, from defaults too.** `FilterIndexHooks` walks published post content for `designsetgo/query-filter` blocks and registers their taxonomy. It merges parsed attributes over the block type's registered defaults first — WordPress omits an attribute equal to its default, so reading `$attrs['taxonomy']` raw misses every filter left on `category`, which is the default. If you add a filter kind that uses a taxonomy, add it to `FilterIndexHooks::TAXONOMY_FILTER_KINDS` or it will never build index rows and its counts will silently render empty.
+
+**Re-initialisation.** Both refresh paths tell the page that markup changed, so a layout block with a frontend runtime comes back to life:
+
+- A **filter/sort refresh** replaces the whole region's `innerHTML`, then dispatches `dsgo-content-loaded` on `document` with `detail: { source: 'query-refresh', container: region }`. Every block that already listens for that event (the bfcache re-init hook) picks the new markup up for free. Instances bound to the old, now-detached elements must tear themselves down — `slider/view.js` prunes them on each init pass, otherwise every filter change leaks a set of document-level listeners.
+- A **load-more append** leaves the host element in place and only adds children, so an element-keyed init guard would skip it. The append dispatches `dsgo-query-items-appended` on the item container (bubbling, `detail: { queryId, added }`); the host listens and re-derives whatever it computed from the old item count. `DSGSlider` rebuilds clones, dots and cached dimensions, then advances onto the first new slide — `view.js` moves focus there for the screen-reader handoff, and an off-screen slide is `inert`, which refuses focus.
+
+  **A host whose layout derives from the item count must handle this event.** `designsetgo/slider` does. `designsetgo/scroll-slides` does not: its pin-spacer height and nav are built once at init with no teardown path, so appended panels would be unreachable. Pair scroll-slides with `numbered` pagination, or none at all.
+
+**One interaction, one request.** Every control is wired twice — the Interactivity API store action bound to the element, and the document-level delegated listener that keeps working once a refresh has de-hydrated the markup. `markHandledEvent()` / `isHandledEvent()` in `view-helpers.js` decide which one acts, and **the claim is keyed on `event.target`, not on the event object.** That is not a shortcut: the IAPI passes store actions a `Proxy` around the native event (`wrapEventAsync()`, skipped only for actions wrapped in `withSyncEvent()`), so an identity check can never match the event the delegated listener receives — which is what made a single Load more click fetch and append the same page twice. `withScope()` runs a generator action synchronously up to its first `yield`, so the claim is always in place before the event bubbles to `document`; it is released on the next task.
+
+  If you add a delegated handler here, claim through those helpers rather than by event identity, and remember that two *different* events from one gesture still count twice — blurring a search input to click Submit fires `change` and then `submit`, so the `change` handler stands down for any control inside a `form[data-wp-on--submit]`.
+
+**Pagination × presentation.** `designsetgo/query-pagination` adapts to the host:
+
+| Kind | Grid host | Carousel host (slider, scroll-slides) |
+|---|---|---|
+| `numbered` | Supported | Supported — a full page navigation, so presentation is irrelevant |
+| `loadmore` | Supported | Supported — new items append to the track and the host re-syncs |
+| `infinite` | Supported | **Degrades to `loadmore`** |
+
+Infinite scroll hangs on a sentinel below the items, reached by scrolling the page down past them. A carousel keeps its items in a fixed-height viewport, so the sentinel no longer tracks the reader's progress: it either intersects on first paint and pulls every page down at once, or is never reached. The presentation wins. `designsetgo_query_host_supports_infinite_scroll( $host_name )` is the decision — `true` only for `designsetgo/query-results` and for a query with no host block at all — and it is filterable, so a third-party host that *does* grow the page vertically can opt back in:
+
+```php
+add_filter(
+    'designsetgo_query_host_supports_infinite_scroll',
+    function ( $supported, $host_name ) {
+        return 'acme/masonry' === $host_name ? true : $supported;
+    },
+    10,
+    2
+);
+```
+
+In the editor, `designsetgo/query-pagination` shows a warning with a one-click **Switch to Load more**, previews the Load more button rather than a sentinel, and hides the two sentinel-only settings.
+
+Other pairings:
 - Scroll-slides + `designsetgo/query-group-header` — group headers become pinned section headings.
 - Slider + grouping (`groupBy` attribute) — not recommended; interleaved group headers inside a carousel are noisy. Not blocked in the editor, but call it out in your variation docs if you ship one.
 

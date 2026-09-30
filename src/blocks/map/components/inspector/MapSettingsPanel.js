@@ -18,12 +18,34 @@ import {
 	// eslint-disable-next-line @wordpress/no-unsafe-wp-apis
 	__experimentalUnitControl as UnitControl,
 } from '@wordpress/components';
-import { useState, useCallback } from '@wordpress/element';
+import { useState, useEffect } from '@wordpress/element';
 import { DsgoInspectorPanel } from '../../../../components/shared';
-import { geocodeAddress } from '../../utils/geocoding';
+import useAddressSearch from '../../utils/use-address-search';
+import { hasNoLocation } from '../MapPlaceholder';
 
 const DEFAULT_PRIVACY_NOTICE =
 	'This map will load content from external services. Click to load and view the map.';
+
+/**
+ * Help text describing what each provider costs the author.
+ *
+ * @param {string} provider - Current dsgoProvider value.
+ * @return {string} Help text.
+ */
+function providerHelp(provider) {
+	if (provider === 'googlemaps') {
+		return __('Requires a Google Maps API key.', 'designsetgo');
+	}
+
+	if (provider === 'googlemaps-embed') {
+		return __(
+			'No API key needed. Google renders the map in an embedded frame, so the marker icon, marker color, and map style settings do not apply.',
+			'designsetgo'
+		);
+	}
+
+	return __('Privacy-friendly and free to use.', 'designsetgo');
+}
 
 export default function MapSettingsPanel({ attributes, setAttributes }) {
 	const {
@@ -40,45 +62,27 @@ export default function MapSettingsPanel({ attributes, setAttributes }) {
 		dsgoPrivacyNotice,
 	} = attributes;
 
-	const [isSearching, setIsSearching] = useState(false);
-	const [searchError, setSearchError] = useState('');
+	// Google owns the rendering in embed mode, so the marker and style controls
+	// would be dead UI — hide them rather than let them silently do nothing.
+	const isEmbedProvider = dsgoProvider === 'googlemaps-embed';
 
-	const handleAddressSearch = useCallback(async () => {
-		if (!dsgoAddress || dsgoAddress.trim() === '') {
-			setSearchError(
-				__('Please enter an address to search.', 'designsetgo')
-			);
-			return;
+	const { search, isSearching, searchError, setSearchError } =
+		useAddressSearch(setAttributes);
+
+	// While the map has no location yet, typing here stays local until a
+	// search succeeds, as it does in the placeholder: an address on its own
+	// counts as a location (view.js geocodes it), so writing dsgoAddress on
+	// every keystroke would swap the placeholder out for "Lon" mid-word.
+	const isUnlocated = hasNoLocation(attributes);
+	const [addressDraft, setAddressDraft] = useState(null);
+	const addressValue = addressDraft ?? dsgoAddress;
+	useEffect(() => {
+		if (!isUnlocated) {
+			setAddressDraft(null);
 		}
+	}, [isUnlocated]);
 
-		setIsSearching(true);
-		setSearchError('');
-
-		try {
-			const result = await geocodeAddress(dsgoAddress);
-
-			if (result) {
-				setAttributes({
-					dsgoLatitude: result.lat,
-					dsgoLongitude: result.lng,
-					dsgoAddress: result.display_name,
-				});
-			} else {
-				setSearchError(
-					__(
-						'Address not found. Please try a different search.',
-						'designsetgo'
-					)
-				);
-			}
-		} catch (error) {
-			setSearchError(
-				__('Failed to search address. Please try again.', 'designsetgo')
-			);
-		} finally {
-			setIsSearching(false);
-		}
-	}, [dsgoAddress, setAttributes]);
+	const handleAddressSearch = () => search(addressValue);
 
 	const handleAddressKeyPress = (event) => {
 		if (event.key === 'Enter') {
@@ -115,19 +119,16 @@ export default function MapSettingsPanel({ attributes, setAttributes }) {
 							),
 							value: 'googlemaps',
 						},
+						{
+							label: __(
+								'Google Maps (No API key)',
+								'designsetgo'
+							),
+							value: 'googlemaps-embed',
+						},
 					]}
 					onChange={(value) => setAttributes({ dsgoProvider: value })}
-					help={
-						dsgoProvider === 'openstreetmap'
-							? __(
-									'Privacy-friendly and free to use.',
-									'designsetgo'
-								)
-							: __(
-									'Requires a Google Maps API key.',
-									'designsetgo'
-								)
-					}
+					help={providerHelp(dsgoProvider)}
 					__next40pxDefaultSize
 					__nextHasNoMarginBottom
 				/>
@@ -181,9 +182,13 @@ export default function MapSettingsPanel({ attributes, setAttributes }) {
 			>
 				<TextControl
 					label={__('Search Address', 'designsetgo')}
-					value={dsgoAddress}
+					value={addressValue}
 					onChange={(value) => {
-						setAttributes({ dsgoAddress: value });
+						if (isUnlocated) {
+							setAddressDraft(value);
+						} else {
+							setAttributes({ dsgoAddress: value });
+						}
 						setSearchError('');
 					}}
 					onKeyPress={handleAddressKeyPress}
@@ -203,7 +208,7 @@ export default function MapSettingsPanel({ attributes, setAttributes }) {
 					variant="secondary"
 					onClick={handleAddressSearch}
 					isBusy={isSearching}
-					disabled={!dsgoAddress || isSearching}
+					disabled={!addressValue || isSearching}
 					style={{ marginTop: '8px' }}
 				>
 					{isSearching
@@ -302,26 +307,28 @@ export default function MapSettingsPanel({ attributes, setAttributes }) {
 				/>
 			</DsgoInspectorPanel.Item>
 
-			<DsgoInspectorPanel.Item
-				label={__('Marker Icon', 'designsetgo')}
-				hasValue={() => dsgoMarkerIcon !== '📍'}
-				onDeselect={() => setAttributes({ dsgoMarkerIcon: '📍' })}
-				isShownByDefault
-			>
-				<TextControl
+			{!isEmbedProvider && (
+				<DsgoInspectorPanel.Item
 					label={__('Marker Icon', 'designsetgo')}
-					value={dsgoMarkerIcon}
-					onChange={(value) =>
-						setAttributes({ dsgoMarkerIcon: value || '📍' })
-					}
-					help={__(
-						'Enter an emoji or icon character.',
-						'designsetgo'
-					)}
-					__next40pxDefaultSize
-					__nextHasNoMarginBottom
-				/>
-			</DsgoInspectorPanel.Item>
+					hasValue={() => dsgoMarkerIcon !== '📍'}
+					onDeselect={() => setAttributes({ dsgoMarkerIcon: '📍' })}
+					isShownByDefault
+				>
+					<TextControl
+						label={__('Marker Icon', 'designsetgo')}
+						value={dsgoMarkerIcon}
+						onChange={(value) =>
+							setAttributes({ dsgoMarkerIcon: value || '📍' })
+						}
+						help={__(
+							'Enter an emoji or icon character.',
+							'designsetgo'
+						)}
+						__next40pxDefaultSize
+						__nextHasNoMarginBottom
+					/>
+				</DsgoInspectorPanel.Item>
+			)}
 
 			<DsgoInspectorPanel.Item
 				label={__('Aspect Ratio', 'designsetgo')}

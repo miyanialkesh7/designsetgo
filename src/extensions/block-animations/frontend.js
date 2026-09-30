@@ -20,6 +20,16 @@ function initBlockAnimations() {
 		return;
 	}
 
+	// A visual-review capture (Site Designer appends sd-visual-review to the
+	// URL) screenshots the whole page without scrolling it, so the scroll
+	// observer would leave everything below the fold at opacity 0. Show every
+	// animated block in its resting state instead; the stylesheet honors the
+	// class the same way it honors reduced motion.
+	if (isVisualReviewCapture()) {
+		document.documentElement.classList.add('dsgo-visual-review');
+		return;
+	}
+
 	const animatedElements = document.querySelectorAll(
 		'[data-dsgo-animation-enabled="true"]'
 	);
@@ -30,6 +40,13 @@ function initBlockAnimations() {
 
 	// Process each animated element
 	animatedElements.forEach((element) => {
+		// Scroll-linked elements are driven entirely by CSS animation-timeline.
+		// Toggling the entrance class here would put a second, clock-driven
+		// animation on the same element and the two would fight.
+		if (element.dataset.dsgoScrollLinked === 'true') {
+			return;
+		}
+
 		// Prevent duplicate initialization
 		if (element.dataset.dsgoAnimationInitialized) {
 			return;
@@ -45,6 +62,20 @@ function initBlockAnimations() {
 		element.style.animationDuration = `${duration}ms`;
 		element.style.animationDelay = `${delay}ms`;
 		element.style.animationTimingFunction = easing;
+
+		// Mirror them as custom properties. A stagger container animates its
+		// children rather than itself, and the animation-* longhands above do
+		// not inherit - custom properties do.
+		element.style.setProperty('--dsgo-animation-duration', `${duration}ms`);
+		element.style.setProperty('--dsgo-animation-delay', `${delay}ms`);
+		element.style.setProperty('--dsgo-animation-easing', easing);
+
+		if (element.dataset.dsgoStaggerStep) {
+			element.style.setProperty(
+				'--dsgo-stagger-step',
+				`${element.dataset.dsgoStaggerStep}ms`
+			);
+		}
 
 		// Apply trigger-specific behavior
 		switch (trigger) {
@@ -64,6 +95,21 @@ function initBlockAnimations() {
 				animateOnScroll(element);
 		}
 	});
+}
+
+/**
+ * Whether the page is being captured for a visual review rather than visited.
+ *
+ * @return {boolean} True when the URL carries the sd-visual-review parameter.
+ */
+export function isVisualReviewCapture() {
+	try {
+		return new URLSearchParams(window.location.search).has(
+			'sd-visual-review'
+		);
+	} catch (error) {
+		return false;
+	}
 }
 
 document.addEventListener('DOMContentLoaded', initBlockAnimations);

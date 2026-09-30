@@ -45,6 +45,7 @@ const sharedAttributes = {
  * The last static markup, immediately before the block became server-rendered.
  */
 const vStatic = {
+	apiVersion: 3,
 	supports: sharedSupports,
 	attributes: sharedAttributes,
 
@@ -158,10 +159,11 @@ const vStatic = {
 /**
  * Version 1: Before aria-required was added to required fields.
  *
- * The site-designer-api generated HTML without aria-required="true" on required
+ * The page generator emitted HTML without aria-required="true" on required
  * input fields. Kept for provenance; vStatic already covers this content.
  */
 const v1 = {
+	apiVersion: 3,
 	supports: sharedSupports,
 	attributes: sharedAttributes,
 

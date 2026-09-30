@@ -29,7 +29,7 @@ import { DsgoInspectorPanel } from '../../components/shared';
 import { useEffect, useMemo } from '@wordpress/element';
 import { useSelect } from '@wordpress/data';
 import classnames from 'classnames';
-import { useUniqueBlockId } from '../../hooks';
+import { useUniqueFormId } from './utils/unique-form-id';
 import {
 	encodeColorValue,
 	decodeColorValue,
@@ -37,6 +37,7 @@ import {
 import { convertColorToCSSVar } from '../../utils/convert-preset-to-css-var';
 import { validateCSSLength } from '../../utils/css-generator';
 import FormBuilderPlaceholder from './components/FormBuilderPlaceholder';
+import TurnstileSettings from './components/TurnstileSettings';
 
 // Non-default submitButtonVariation values from block.json. Allowlisted before
 // interpolation into the class name. MUST MATCH save.js.
@@ -78,6 +79,9 @@ export default function FormBuilderEdit({
 		fieldBorderColor,
 		fieldBackgroundColor,
 		fieldBorderRadius,
+		fieldFocusColor,
+		fieldErrorColor,
+		fieldSuccessColor,
 		submitButtonColor,
 		submitButtonBackgroundColor,
 		submitButtonPaddingVertical,
@@ -145,12 +149,7 @@ export default function FormBuilderEdit({
 		? ` is-style-${submitButtonVariation}`
 		: '';
 
-	useUniqueBlockId({
-		clientId,
-		attributeName: 'formId',
-		value: formId,
-		setAttributes,
-	});
+	useUniqueFormId({ clientId, setAttributes });
 
 	// Track child count so we can show the template chooser on first insert,
 	// and build the reply-to dropdown options from the actual form fields.
@@ -207,6 +206,9 @@ export default function FormBuilderEdit({
 		'--dsgo-form-border-color': convertColorToCSSVar(fieldBorderColor),
 		'--dsgo-form-field-bg': convertColorToCSSVar(fieldBackgroundColor),
 		'--dsgo-form-border-radius': validateCSSLength(fieldBorderRadius),
+		'--dsgo-form-focus-color': convertColorToCSSVar(fieldFocusColor),
+		'--dsgo-form-error-color': convertColorToCSSVar(fieldErrorColor),
+		'--dsgo-form-success-color': convertColorToCSSVar(fieldSuccessColor),
 		// Button colors now applied as inline styles on button element
 	};
 
@@ -809,10 +811,9 @@ export default function FormBuilderEdit({
 							type="url"
 							placeholder="https://example.com/thank-you"
 							help={__(
-								'Redirect to this URL after successful submission. Leave empty to show the success message instead. Requires AJAX Submit to be enabled.',
+								'Redirect to this URL after successful submission. Leave empty to show the success message instead.',
 								'designsetgo'
 							)}
-							disabled={!ajaxSubmit}
 							__next40pxDefaultSize
 							__nextHasNoMarginBottom
 						/>
@@ -931,51 +932,12 @@ export default function FormBuilderEdit({
 						}
 						isShownByDefault
 					>
-						<ToggleControl
-							label={__(
-								'Enable Cloudflare Turnstile',
-								'designsetgo'
-							)}
-							checked={enableTurnstile}
+						<TurnstileSettings
+							enabled={enableTurnstile}
 							onChange={(value) =>
 								setAttributes({ enableTurnstile: value })
 							}
-							help={__(
-								'Privacy-friendly CAPTCHA alternative',
-								'designsetgo'
-							)}
-							__nextHasNoMarginBottom
 						/>
-						{enableTurnstile && (
-							<p className="dsgo-form-builder__turnstile-note">
-								{__(
-									'Configure your Turnstile keys in',
-									'designsetgo'
-								)}{' '}
-								<a
-									href={
-										window.designSetGoAdmin?.adminUrl +
-										'admin.php?page=designsetgo-settings'
-									}
-									target="_blank"
-									rel="noopener noreferrer"
-									aria-label={__(
-										'Settings → Integrations (opens in new tab)',
-										'designsetgo'
-									)}
-								>
-									{__(
-										'Settings → Integrations',
-										'designsetgo'
-									)}
-								</a>
-								.{' '}
-								{__(
-									'Widget mode (Managed, Non-interactive, Invisible) is configured in your Cloudflare dashboard.',
-									'designsetgo'
-								)}
-							</p>
-						)}
 					</DsgoInspectorPanel.Item>
 
 					<DsgoInspectorPanel.Item
@@ -1026,10 +988,9 @@ export default function FormBuilderEdit({
 								onChange={(value) =>
 									setAttributes({ emailTo: value })
 								}
-								type="email"
 								placeholder="admin@example.com"
 								help={__(
-									'Leave empty to use the site admin email address',
+									'Separate several addresses with commas. Leave empty to use the site admin email address.',
 									'designsetgo'
 								)}
 								__next40pxDefaultSize
@@ -1262,6 +1223,57 @@ export default function FormBuilderEdit({
 							onColorChange: (color) =>
 								setAttributes({
 									fieldBackgroundColor:
+										encodeColorValue(
+											color,
+											colorGradientSettings
+										) || '',
+								}),
+							enableAlpha: true,
+							clearable: true,
+						},
+						{
+							label: __('Focus Color', 'designsetgo'),
+							colorValue: decodeColorValue(
+								fieldFocusColor,
+								colorGradientSettings
+							),
+							onColorChange: (color) =>
+								setAttributes({
+									fieldFocusColor:
+										encodeColorValue(
+											color,
+											colorGradientSettings
+										) || '',
+								}),
+							enableAlpha: true,
+							clearable: true,
+						},
+						{
+							label: __('Error Color', 'designsetgo'),
+							colorValue: decodeColorValue(
+								fieldErrorColor,
+								colorGradientSettings
+							),
+							onColorChange: (color) =>
+								setAttributes({
+									fieldErrorColor:
+										encodeColorValue(
+											color,
+											colorGradientSettings
+										) || '',
+								}),
+							enableAlpha: true,
+							clearable: true,
+						},
+						{
+							label: __('Success Color', 'designsetgo'),
+							colorValue: decodeColorValue(
+								fieldSuccessColor,
+								colorGradientSettings
+							),
+							onColorChange: (color) =>
+								setAttributes({
+									fieldSuccessColor:
 										encodeColorValue(
 											color,
 											colorGradientSettings

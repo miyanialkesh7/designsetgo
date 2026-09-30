@@ -13,6 +13,20 @@
 	.dsgo-heading-segment + .dsgo-heading-segment {
 		margin-inline-start: var(--dsgo-segment-gap, 0);
 	}
+
+	// The serializer writes a newline between each segment block, and that
+	// whitespace collapses to a single space on the frontend. The editor
+	// renders the segments adjacent with no text node between them, so the
+	// space has to be added back here or the canvas shows them run together.
+	// A segment renders either __animated or __text, never both, so these
+	// two rules cannot double up on the same element.
+	.dsgo-heading-segment:not(:first-child) .dsgo-heading-segment__animated {
+		margin-inline-start: var(--dsgo-editor-segment-gap);
+	}
+
+	.dsgo-heading-segment:not(:first-child) .dsgo-heading-segment__text {
+		margin-inline-start: var(--dsgo-editor-segment-gap);
+	}
 }
 
 // Heading level picker in the inspector
@@ -58,6 +72,13 @@
 	}
 }
 
+.dsgo-advanced-heading__animation-notice {
+	margin: 0;
+	padding: 12px;
+	border-left: 3px solid var(--wp-components-color-accent, #3858e9);
+	background: var(--wp-components-color-gray-100, #f0f0f0);
+}
+
 // Text alignment support in editor
 .dsgo-advanced-heading.has-text-align-left .dsgo-advanced-heading__inner {
 	text-align: left;
@@ -69,4 +90,10 @@
 
 .dsgo-advanced-heading.has-text-align-right .dsgo-advanced-heading__inner {
 	text-align: right;
+}
+
+// A saved line break starts a new line; it must not acquire a synthetic word gap.
+.dsgo-advanced-heading .dsgo-heading-segment:has(.dsgo-heading-segment__text > br:last-child) + .dsgo-heading-segment .dsgo-heading-segment__text,
+.dsgo-advanced-heading .dsgo-heading-segment .dsgo-heading-segment__text:has(> br:first-child) {
+	margin-inline-start: 0;
 }

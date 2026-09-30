@@ -76,7 +76,11 @@
 		}
 	},
 	"selectors": {
-		"root": ".wp-block-designsetgo-icon-button .dsgo-icon-button"
+		"root": ".wp-block-designsetgo-icon-button .dsgo-icon-button",
+		"spacing": {
+			"root": ".wp-block-designsetgo-icon-button .dsgo-icon-button",
+			"margin": ".wp-block-designsetgo-icon-button"
+		}
 	},
 	"attributes": {
 		"justification": {
@@ -92,6 +96,13 @@
 			"type": "string",
 			"source": "html",
 			"selector": ".dsgo-icon-button__text",
+			"default": ""
+		},
+		"ariaLabel": {
+			"type": "string",
+			"source": "attribute",
+			"selector": ".dsgo-icon-button",
+			"attribute": "aria-label",
 			"default": ""
 		},
 		"url": {
@@ -154,5 +165,5 @@
 	},
 	"editorScript": "file:./index.js",
 	"editorStyle": "file:./index.css",
-	"style": "file:./index.css"
+	"style": "file:./style-index.css"
 }
